@@ -1,0 +1,139 @@
+# ---------------------------------------------------------------------------
+# Macropad remapper
+#
+# Binding forms (both are equivalent):
+#   F13 = "Label|action"
+#   F13 = { label = "Label", action = "action" }      # `detail` / `cmd` also accepted
+#   F13 = { label = "Vol", action = "{Volume_Up}", repeat = true }  # fire on key repeat
+#
+# Actions:
+#   {Volume_Up} ^+n #{PgUp} abc    send keys, AutoHotkey style:
+#                                  ^ Ctrl   ! Alt   + Shift   # Win
+#                                  {Key}  {Key 3}  {WheelUp}  {WheelDown}  {+} {{} {}}
+#   sound:path/to/file.mp3         play audio (relative to this file)
+#   run:"C:/path/app.exe" args     start a program
+#   call:cycleapp+ / cycleapp-     built-ins (also: call:reload, call:pause)
+#   ""  or  none                   swallow the key, do nothing
+#
+# Tables:
+#   [default]                      fallback profile
+#   ["photoshop.exe"]              base layer for that exe (quote it: the dot!)
+#   ["photoshop.exe".mod1]         layer while MOD_1 is held
+#   ["photoshop.exe".mod2]         layer while MOD_2 is held
+#   ["photoshop.exe".mod12]        layer while both are held
+# ---------------------------------------------------------------------------
+
+[settings]
+mod1 = "F24"            # hold = layer 1
+mod2 = "F23"            # hold = layer 2
+# overlay: "off" | "hold" (while a mod key is held) | "flash" (hold + after every action) | "always"
+overlay = "hold"
+overlay_acrylic = true     # false = plain semi-transparent window
+overlay_tint = "#16161a"   # acrylic tint colour (keep it dark, see notes)
+overlay_opacity = 150      # acrylic: tint strength 0..255 (lower = clearer glass)
+                           # solid:   whole-window opacity 30..255
+overlay_hide_ms = 1200     # linger after release / flash duration
+overlay_pos = "top-right"  # top-left top-right bottom-left bottom-right center
+inherit_layers = true   # key unset in a mod layer falls through: app.mod -> default.mod -> app.base -> default.base
+inherit_default = true  # keys missing from an app profile fall back to [default]
+
+# ------------------------------------------------------------------ default
+[default]
+F13 = "7|7"
+F14 = "8|8"
+F15 = "9|9"
+F16 = "0|0"
+F17 = "4|4"
+F18 = "5|5"
+F19 = "6|6"
+F20 = "=|="
+F21 = "1|1"
+F22 = "2|2"
+# F23 / F24 are MOD_2 / MOD_1 (see [settings]); they never send anything themselves
+
+Numpad1 = { label = "Vol -", action = "{Volume_Down}", repeat = true }
+Numpad2 = "Mute|{Volume_Mute}"
+Numpad3 = { label = "Vol +", action = "{Volume_Up}", repeat = true }
+
+Numpad4 = "Prev App|call:cycleapp-"
+Numpad5 = "Mute|{Volume_Mute}"
+Numpad6 = "Next App|call:cycleapp+"
+
+Numpad7 = "Vol -|{Volume_Down}"
+Numpad8 = "Mute|{Volume_Mute}"
+Numpad9 = "Vol +|{Volume_Up}"
+
+[default.mod1]
+F13 = "Home|{Home}"
+F14 = "Up|{Up}"
+F15 = "End|{End}"
+F17 = "Left|{Left}"
+F18 = "Down|{Down}"
+F19 = "Right|{Right}"
+Numpad1 = "Prev Track|{Media_Prev}"
+Numpad2 = "Play/Pause|{Media_Play_Pause}"
+Numpad3 = "Next Track|{Media_Next}"
+
+# ------------------------------------------------------------------ vivaldi
+["vivaldi.exe"]
+F13 = "Play Sound|sound:audio/ketawa.mp3"
+Numpad1 = "Vol -|{WheelDown}"
+Numpad2 = "Mute|{Volume_Mute}"
+Numpad3 = "Vol +|{WheelUp}"
+Numpad7 = "Prev Frame|,"
+Numpad8 = "Play/Pause|{Media_Play_Pause}"
+Numpad9 = "Next Frame|."
+
+["vivaldi.exe".mod1]
+F13 = "Back|!{Left}"
+F14 = "Forward|!{Right}"
+F15 = "Reload|{F5}"
+F16 = "New Tab|^t"
+F17 = "Close Tab|^w"
+F18 = "Reopen Tab|^+t"
+Numpad1 = "Prev Tab|^+{Tab}"
+Numpad3 = "Next Tab|^{Tab}"
+
+# ---------------------------------------------------------------- photoshop
+# NOTE: "#" means Win in AHK syntax. If you meant Ctrl, use "^" instead.
+["photoshop.exe"]
+F13 = "New Doc|#n"
+F14 = "Exposure|#x"
+F15 = "Hue|#h"
+F16 = "Color Balance|#k"
+F17 = "Curves|#c"
+F18 = "Split Text|#/"
+F19 = "Create Solid|#+s"
+F20 = "Blur|#b"
+F21 = "Move 2 Main|#{PgUp}"
+F22 = "Move 2 BG|#{PgDn}"
+F23 = "RedBox|#r"
+F24 = "Save|#s"
+Numpad1 = "Scale -|["
+Numpad2 = "Brush|b"
+Numpad3 = "Scale +|]"
+Numpad7 = "ZoomOut|{WheelDown}"
+Numpad8 = "Scrnsht|{PrintScreen}"
+Numpad9 = "ZoomIn|{WheelUp}"
+
+["photoshop.exe".mod1]
+F13 = "Undo|^z"
+F14 = "Redo|^+z"
+F15 = "Deselect|^d"
+F16 = "Invert|^i"
+Numpad1 = "Opacity -|{Left}"
+Numpad3 = "Opacity +|{Right}"
+Numpad7 = "Rotate L|{WheelDown}"
+Numpad9 = "Rotate R|{WheelUp}"
+
+["photoshop.exe".mod2]
+F13 = "Eraser|e"
+F14 = "Lasso|l"
+F15 = "Wand|w"
+F16 = "Move|v"
+
+# ------------------------------------------------------------------- fpilot
+["fpilot.exe"]
+F13 = "Up folder|!{Up}"
+F14 = "New folder|^+n"
+F15 = "Rename|{F2}"
