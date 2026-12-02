@@ -33,7 +33,10 @@ overlay_tint = "#16161a"   # acrylic tint colour (keep it dark, see notes)
 overlay_opacity = 150      # acrylic: tint strength 0..255 (lower = clearer glass)
                            # solid:   whole-window opacity 30..255
 overlay_hide_ms = 1200     # linger after release / flash duration
-overlay_pos = "top-right"  # top-left top-right bottom-left bottom-right center
+overlay_height = 274       # overlay height in 96-dpi units; rows grow/shrink to fit (120..2000)
+overlay_pos = "bottom-center"  # top-left top-center top-right center-left center center-right
+                           # bottom-left bottom-center bottom-right
+                           # or an exact screen coordinate: "1000:1200" (x:y, pixels)
 inherit_layers = true   # key unset in a mod layer falls through: app.mod -> default.mod -> app.base -> default.base
 inherit_default = true  # keys missing from an app profile fall back to [default]
 

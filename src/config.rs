@@ -32,6 +32,44 @@ pub struct Profile {
     pub layers: [HashMap<u32, Arc<Binding>>; 4],
 }
 
+/// Where the overlay is placed. Named positions are relative to the monitor work area;
+/// `Exact` is a raw screen coordinate in physical pixels.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OverlayPos {
+    TopLeft,
+    TopCenter,
+    TopRight,
+    CenterLeft,
+    Center,
+    CenterRight,
+    BottomLeft,
+    BottomCenter,
+    BottomRight,
+    Exact(i32, i32),
+}
+
+fn parse_pos(s: &str) -> Option<OverlayPos> {
+    let t = s.trim().to_ascii_lowercase();
+    if let Some((x, y)) = t.split_once(':') {
+        return Some(OverlayPos::Exact(
+            x.trim().parse().ok()?,
+            y.trim().parse().ok()?,
+        ));
+    }
+    Some(match t.replace('_', "-").as_str() {
+        "top-left" => OverlayPos::TopLeft,
+        "top-center" | "top" | "center-top" => OverlayPos::TopCenter,
+        "top-right" => OverlayPos::TopRight,
+        "center-left" | "left" | "middle-left" => OverlayPos::CenterLeft,
+        "center" | "middle" => OverlayPos::Center,
+        "center-right" | "right" | "middle-right" => OverlayPos::CenterRight,
+        "bottom-left" => OverlayPos::BottomLeft,
+        "bottom-center" | "bottom" | "center-bottom" => OverlayPos::BottomCenter,
+        "bottom-right" => OverlayPos::BottomRight,
+        _ => return None,
+    })
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum OverlayMode {
     Off,
@@ -48,7 +86,8 @@ pub struct Config {
     pub overlay_acrylic: bool,
     pub overlay_tint: (u8, u8, u8),
     pub overlay_hide_ms: u32,
-    pub overlay_pos: String,
+    pub overlay_height: i32,
+    pub overlay_pos: OverlayPos,
     pub mod1: u32,
     pub mod2: u32,
     pub inherit_default: bool,
@@ -102,7 +141,8 @@ pub fn load(path: &Path) -> Result<Config, String> {
         overlay_acrylic: true,
         overlay_tint: (22, 22, 26),
         overlay_hide_ms: 1200,
-        overlay_pos: "bottom-right".into(),
+        overlay_height: 274,
+        overlay_pos: OverlayPos::BottomRight,
         mod1: 0,
         mod2: 0,
         inherit_default: true,
@@ -156,9 +196,17 @@ pub fn load(path: &Path) -> Result<Config, String> {
                     ("overlay_hide_ms", toml::Value::Integer(n)) => {
                         cfg.overlay_hide_ms = (*n).clamp(0, 60_000) as u32
                     }
-                    ("overlay_pos", toml::Value::String(s)) => {
-                        cfg.overlay_pos = s.to_ascii_lowercase()
+                    ("overlay_height", toml::Value::Integer(n)) => {
+                        cfg.overlay_height = (*n).clamp(120, 2000) as i32
                     }
+                    ("overlay_pos", toml::Value::String(s)) => match parse_pos(s) {
+                        Some(p) => cfg.overlay_pos = p,
+                        None => errs.push(format!(
+                            "[settings] overlay_pos: expected top-left, top-center, top-right, \
+                             center-left, center, center-right, bottom-left, bottom-center, \
+                             bottom-right or \"x:y\", got `{s}`"
+                        )),
+                    },
                     ("mod_tap", _) => {} // removed feature; ignored so old configs still load
                     ("inherit_default", toml::Value::Boolean(b)) => cfg.inherit_default = *b,
                     ("inherit_layers", toml::Value::Boolean(b)) => cfg.inherit_layers = *b,

@@ -14,7 +14,7 @@ use std::{
 };
 
 use crate::{
-    config::{BASE, Config, LAYER_NAMES, OverlayMode},
+    config::{BASE, Config, LAYER_NAMES, OverlayMode, OverlayPos},
     state::*,
 };
 use windows::{
@@ -45,9 +45,9 @@ use windows::{
 
 const T_HIDE: usize = 1;
 const T_HOT: usize = 2;
-const SCALE: f32 = 140.0; //96.0;
+const SCALE: f32 = 130.0;//96.0;
 
-// logical (96 dpi) overlay size
+// logical (96 dpi) overlay size; height is configurable via `overlay_height`
 const OV_W: i32 = 664;
 const OV_H: i32 = 274;
 
@@ -148,7 +148,7 @@ fn key_color() -> COLORREF {
 
 unsafe fn show_overlay(ov: HWND, cfg: &Config) {
     let s = scale();
-    let (w, h) = (px(OV_W, s), px(OV_H, s));
+    let (w, h) = (px(OV_W, s), px(cfg.overlay_height, s));
     let mut wa = RECT::default();
     let _ = SystemParametersInfoW(
         SPI_GETWORKAREA,
@@ -157,20 +157,28 @@ unsafe fn show_overlay(ov: HWND, cfg: &Config) {
         SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
     );
     let m = px(20, s);
-    let pos = cfg.overlay_pos.as_str();
-    let x = if pos.contains("left") {
-        wa.left + m
-    } else if pos.contains("right") {
-        wa.right - w - m
-    } else {
-        wa.left + (wa.right - wa.left - w) / 2
-    };
-    let y = if pos.contains("top") {
-        wa.top + m
-    } else if pos.contains("bottom") {
-        wa.bottom - h - m
-    } else {
-        wa.top + (wa.bottom - wa.top - h) / 2
+    let (x, y) = match cfg.overlay_pos {
+        // raw screen coordinate, no margin, no clamping
+        OverlayPos::Exact(x, y) => (x, y),
+        p => {
+            let x = match p {
+                OverlayPos::TopLeft | OverlayPos::CenterLeft | OverlayPos::BottomLeft => {
+                    wa.left + m
+                }
+                OverlayPos::TopRight | OverlayPos::CenterRight | OverlayPos::BottomRight => {
+                    wa.right - w - m
+                }
+                _ => wa.left + (wa.right - wa.left - w) / 2,
+            };
+            let y = match p {
+                OverlayPos::TopLeft | OverlayPos::TopCenter | OverlayPos::TopRight => wa.top + m,
+                OverlayPos::BottomLeft | OverlayPos::BottomCenter | OverlayPos::BottomRight => {
+                    wa.bottom - h - m
+                }
+                _ => wa.top + (wa.bottom - wa.top - h) / 2,
+            };
+            (x, y)
+        }
     };
     if cfg.overlay_acrylic {
         let _ = SetLayeredWindowAttributes(ov, key_color(), 255, LWA_ALPHA | LWA_COLORKEY);
@@ -346,8 +354,9 @@ unsafe fn paint(hdc: HDC, w: i32, h: i32, view: Option<&View>) {
         DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
     );
 
-    // 4x3 key grid
-    let (gx, gy, cw, ch) = (p(14), p(44), p(100), p(72));
+    // 4x3 key grid; rows share the space between the header and the bottom margin
+    let (gx, gy, cw) = (p(14), p(44), p(100));
+    let ch = ((h - gy - p(14)) / 3).max(p(48));
     for i in 0..12usize {
         let (r, c) = (i as i32 / 4, i as i32 % 4);
         let vk = 0x7C + i as u32;
