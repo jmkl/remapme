@@ -8,9 +8,10 @@ mod menu;
 mod overlay;
 mod send;
 mod state;
+mod user;
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     ffi::c_void,
     path::{Path, PathBuf},
     sync::{
@@ -20,8 +21,9 @@ use std::{
     },
     thread,
 };
+pub use user::{ActionEvent, UserActions};
 
-use config::{Action, BASE, Binding, LAYER_NAMES};
+use config::{Action, BASE, Binding, layer_name};
 use state::*;
 use windows::{
     Win32::{
@@ -51,16 +53,29 @@ use windows::{
 
 // ---------------------------------------------------------- hook / dispatch
 
-fn dispatch(b: Arc<Binding>, exe: &Option<String>, layer: usize, vk: u32) {
+fn dispatch(b: Arc<Binding>, exe: &Option<String>, layer: u8, vk: u32) {
     if let Some(tx) = TX.get() {
         let ctx = format!(
             "{} [{}]",
             exe.as_deref().unwrap_or("default"),
-            LAYER_NAMES[layer]
+            layer_name(layer)
         );
-        let _ = tx.send(Job { binding: b, ctx });
+        let _ = tx.send(Job {
+            binding: b,
+            ctx,
+            exe: exe.clone(),
+            layer,
+            vk,
+        });
     }
     post_overlay(vk);
+}
+
+/// Switches layer `n` on for as long as `vk` is held (QMK's MO).
+fn hold_layer(rt: &mut state::Runtime, vk: u32, n: u8) {
+    rt.held.insert(vk);
+    rt.mo.insert(vk, n);
+    rt.layers |= layer_bit(n);
 }
 
 /// Returns true if the key event must be swallowed.
@@ -75,22 +90,15 @@ fn handle(vk: u32, down: bool) -> bool {
         return false;
     }
     let cfg = rt.cfg.clone();
-    let is1 = vk == cfg.mod1;
-    let is2 = vk == cfg.mod2;
 
     // ---- key up
     if !down {
         if !rt.held.remove(&vk) {
             return false; // we never swallowed the down, let the up through
         }
-        if is1 {
-            rt.m1 = false;
-        }
-        if is2 {
-            rt.m2 = false;
-        }
-        // mod keys never send anything on their own, however long they were held
-        if is1 || is2 {
+        // MO keys never send anything; releasing them closes their layer again
+        if let Some(n) = rt.mo.remove(&vk) {
+            rt.layers &= !layer_bit(n);
             post_overlay(0);
         }
         return true;
@@ -99,30 +107,35 @@ fn handle(vk: u32, down: bool) -> bool {
     // ---- key down
     let repeat = rt.held.contains(&vk);
 
-    if is1 || is2 {
+    // MO key from [settings] (mod1 = "F24", m5 = "F20", ...): always global
+    if let Some(n) = cfg.mo_keys.get(&vk).copied() {
         if !repeat {
-            rt.held.insert(vk);
-            if is1 {
-                rt.m1 = true;
-            } else {
-                rt.m2 = true;
-            }
+            hold_layer(rt, vk, n);
             post_overlay(0);
         }
         return true;
     }
 
-    let layer = (rt.m1 as usize) | ((rt.m2 as usize) << 1);
+    let layers = effective(rt);
     let exe = foreground_exe();
-    let Some(b) = cfg.lookup(exe.as_deref(), layer, vk) else {
+    let Some(b) = cfg.lookup(exe.as_deref(), layers, vk) else {
         return false; // not bound here: pass the key through untouched
     };
+
+    // MO key bound in this layer (M3 = "call:mo5"): hold layer 5, send nothing
+    if let Action::Mo(n) = &b.action {
+        if !repeat {
+            hold_layer(rt, vk, *n);
+            post_overlay(0);
+        }
+        return true;
+    }
 
     rt.held.insert(vk);
     if repeat && !b.repeat {
         return true;
     }
-    dispatch(b, &exe, layer, vk);
+    dispatch(b, &exe, active_layer(layers), vk);
     true
 }
 
@@ -178,6 +191,41 @@ unsafe extern "system" fn win_event_proc(
     post_overlay(0); // foreground window changed
 }
 
+/// Latches a layer without a key being held: base -> M1 -> M2 -> base. A held
+/// MO key still takes precedence; the latch survives, so the layer falls back
+/// to it when the key is released.
+fn cycle_layer() {
+    let Ok(mut guard) = RT.lock() else {
+        return;
+    };
+    let Some(rt) = guard.as_mut() else {
+        return;
+    };
+    rt.latch = match active_layer(rt.latch) {
+        0 => layer_bit(1),
+        1 => layer_bit(2),
+        _ => 0,
+    };
+    drop(guard); // post_overlay pumps window messages -> must not hold the lock
+    post_overlay(0);
+}
+
+/// Forces the latched layer (0..=15), dropping any MO layer still held —
+/// useful after a missed key-up left one stuck. Key-up of the stuck key still
+/// clears its entry, so it does not leak into the next press.
+fn set_layer(n: u8) {
+    let Ok(mut guard) = RT.lock() else {
+        return;
+    };
+    let Some(rt) = guard.as_mut() else {
+        return;
+    };
+    rt.latch = if n == 0 { 0 } else { layer_bit(n) };
+    rt.layers = 0;
+    drop(guard);
+    post_overlay(0);
+}
+
 // ------------------------------------------------------------------- worker
 
 fn worker(rx: mpsc::Receiver<Job>) {
@@ -188,6 +236,12 @@ fn worker(rx: mpsc::Receiver<Job>) {
             Action::None => {}
             Action::Send(steps) => send::send_steps(steps),
             Action::Sound(p) => send::play_sound(p),
+            Action::UserEvent { name, payload } => {
+                user::dispatch(name, payload, job.exe.as_deref(), job.layer, job.vk)
+            }
+            Action::Mo(_) => {} // handled in the hook while the key is held
+            Action::CycleLayer => cycle_layer(),
+            Action::SetLayer(n) => set_layer(*n),
             Action::Run(c) => send::run(c),
             Action::Reload => post_command(menu::ID_RELOAD),
             Action::TogglePause => post_command(menu::ID_PAUSE),
@@ -215,20 +269,155 @@ fn config_path() -> Option<PathBuf> {
     Some(file)
 }
 
-fn main() {
+/// Collects user action handlers before the remapper starts.
+///
+/// ```no_run
+/// remapme::builder()
+///     .on_action("batchplay", |ev| {
+///         println!("{}: {}", ev.name, ev.payload);
+///     })
+///     .spawn();
+/// ```
+pub struct Builder {
+    handlers: HashMap<String, user::Handler>,
+}
+
+/// Starts building a remapper with user-space actions.
+pub fn builder() -> Builder {
+    Builder {
+        handlers: HashMap::new(),
+    }
+}
+
+impl Builder {
+    /// Registers a namespace, e.g. `"batchplay"`. Bindings whose action starts
+    /// with `<name>:` are then delivered to `handler` instead of being parsed
+    /// as send strings. Names are case-insensitive and cannot shadow the
+    /// built-in `sound:`, `run:` or `call:` prefixes.
+    ///
+    /// The handler runs on the action worker thread (the same thread that
+    /// sends keys and plays sounds), never inside the keyboard hook. It may
+    /// block without freezing the keyboard; a slow handler delays the actions
+    /// queued behind it.
+    ///
+    /// # Panics
+    /// If `name` is empty, contains anything but ASCII letters, digits, `-`
+    /// or `_`, or is one of the built-in prefixes.
+    pub fn on_action(
+        mut self,
+        name: impl Into<String>,
+        handler: impl Fn(ActionEvent) + Send + Sync + 'static,
+    ) -> Self {
+        let name = name.into();
+        assert!(
+            user::valid_namespace(&name),
+            "invalid user action namespace `{name}`: use ASCII letters, digits, `-` or `_`, \
+             and do not shadow sound:/run:/call:"
+        );
+        self.handlers
+            .insert(name.to_ascii_lowercase(), Box::new(handler));
+        self
+    }
+
+    /// Registers a typed action enum in one go. The enum implements
+    /// [`UserActions`], which declares its config namespaces and how to build
+    /// each variant. The handler gets the enum, so it can `match` on it.
+    ///
+    /// ```no_run
+    /// use remapme::UserActions;
+    ///
+    /// enum AppAction {
+    ///     Batchplay(String),
+    ///     Mute,
+    /// }
+    ///
+    /// impl UserActions for AppAction {
+    ///     fn namespaces() -> &'static [&'static str] {
+    ///         &["batchplay", "mute"]
+    ///     }
+    ///
+    ///     fn parse(namespace: &str, payload: &str) -> Option<Self> {
+    ///         Some(match namespace {
+    ///             "batchplay" => AppAction::Batchplay(payload.to_string()),
+    ///             "mute" => AppAction::Mute,
+    ///             _ => return None,
+    ///         })
+    ///     }
+    /// }
+    ///
+    /// remapme::builder()
+    ///     .on_actions(|action| match action {
+    ///         AppAction::Batchplay(payload) => println!("{payload}"),
+    ///         AppAction::Mute => {}
+    ///     })
+    ///     .spawn();
+    /// ```
+    ///
+    /// # Panics
+    /// If one of [`UserActions::namespaces`] is empty, contains anything but
+    /// ASCII letters, digits, `-` or `_`, or shadows a built-in prefix.
+    pub fn on_actions<A, F>(mut self, handler: F) -> Self
+    where
+        A: UserActions,
+        F: Fn(A) + Send + Sync + 'static,
+    {
+        let handler = Arc::new(handler);
+        for &name in A::namespaces() {
+            assert!(
+                user::valid_namespace(name),
+                "invalid user action namespace `{name}`: use ASCII letters, digits, `-` or `_`, \
+                 and do not shadow sound:/run:/call:"
+            );
+            let handler = Arc::clone(&handler);
+            self.handlers.insert(
+                name.to_ascii_lowercase(),
+                Box::new(move |ev: ActionEvent| {
+                    if let Some(action) = A::parse(name, &ev.payload) {
+                        handler(action);
+                    }
+                }),
+            );
+        }
+        self
+    }
+
+    /// Loads the config and starts the tray, overlay, hook and worker. Blocks
+    /// until the message loop exits.
+    pub fn spawn(self) {
+        if user::install(self.handlers).is_err() {
+            msgbox("remapme::spawn() can only be called once");
+            return;
+        }
+        run_app();
+    }
+}
+
+/// Starts the remapper with the bundled config and no user actions.
+/// For user actions, use [`builder`] instead.
+pub fn spawn() {
+    builder().spawn();
+}
+
+fn run_app() {
     let path = std::env::args_os()
         .nth(1)
         .map(PathBuf::from)
         .or_else(config_path)
         .unwrap_or_else(|| PathBuf::from("config.toml"));
 
-    let cfg = match config::load(&path) {
-        Ok(c) => c,
+    let (cfg, warnings) = match config::load_with(&path, &user::names()) {
+        Ok(loaded) => loaded,
         Err(e) => {
             msgbox(&e);
             return;
         }
     };
+    if !warnings.is_empty() {
+        warnbox(&format!(
+            "Some settings or bindings were ignored:\n\n{}",
+            warnings.join("\n")
+        ));
+    }
     let _ = CFG_PATH.set(path);
 
     let (tx, rx) = mpsc::channel();
@@ -237,8 +426,9 @@ fn main() {
 
     *RT.lock().unwrap() = Some(Runtime {
         cfg: Arc::new(cfg),
-        m1: false,
-        m2: false,
+        layers: 0,
+        mo: HashMap::new(),
+        latch: 0,
         held: HashSet::new(),
         paused: false,
     });

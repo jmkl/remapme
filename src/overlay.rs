@@ -11,10 +11,11 @@ use std::{
         mpsc,
     },
     thread,
+    time::Instant,
 };
 
 use crate::{
-    config::{BASE, Config, LAYER_NAMES, OverlayMode, OverlayPos},
+    config::{Action, Config, OverlayMode, OverlayPos, layer_name},
     state::*,
 };
 use windows::{
@@ -45,48 +46,121 @@ use windows::{
 
 const T_HIDE: usize = 1;
 const T_HOT: usize = 2;
-const SCALE: f32 = 130.0;//96.0;
+const T_ANIM: usize = 3;
 
-// logical (96 dpi) overlay size; height is configurable via `overlay_height`
+// slide-in/out animation: the overlay rises from below and overshoots its resting spot
+const ANIM_FRAME_MS: u32 = 8;
+const SHOW_SECS: f32 = 0.22;
+const HIDE_SECS: f32 = 0.16;
+const SLIDE: i32 = 56; // logical px of travel below the resting position
+
+struct Anim {
+    x: i32,
+    w: i32,
+    h: i32,
+    from: i32,
+    to: i32,
+    hide: bool,
+    start: Instant,
+    dur: f32,
+}
+
+static ANIM: Mutex<Option<Anim>> = Mutex::new(None);
+
+/// Overshoots past 1 before settling on it -> the window rises above its target, then drops back.
+fn ease_out_back(t: f32) -> f32 {
+    const C1: f32 = 1.70158;
+    const C3: f32 = C1 + 1.0;
+    let p = t - 1.0;
+    1.0 + C3 * p * p * p + C1 * p * p
+}
+
+/// Dips slightly below 0 first (anticipation), then accelerates -> falls away from its target.
+fn ease_in_back(t: f32) -> f32 {
+    const C1: f32 = 1.70158;
+    const C3: f32 = C1 + 1.0;
+    C3 * t * t * t - C1 * t * t
+}
+const SCALE: f32 = 130.0; //96.0;
+
+// logical (96 dpi) overlay size; width and height are configurable via `overlay_width` /
+// `overlay_height`. OV_W / OV_H are only the initial size before the first show.
 const OV_W: i32 = 664;
 const OV_H: i32 = 274;
 
 #[derive(Clone)]
 struct View {
     exe: String,
-    layer: usize,
+    layer: u8,
     cells: [String; 12],     // F13..F24, row-major, 4 columns
     knobs: [[String; 3]; 3], // per row: ccw, press, cw  (Numpad1..9)
     hot: u32,                // vk that just fired
-    mod1: u32,
-    mod2: u32,
-    m1: bool,
-    m2: bool,
+    /// keys to highlight: the one that just fired, plus MO keys that are open
+    hot_vks: HashSet<u32>,
     acrylic: bool,
 }
 
 static VIEW: Mutex<Option<View>> = Mutex::new(None);
 
-fn build_view(cfg: &Config, exe: Option<&str>, layer: usize, hot: u32, m1: bool, m2: bool) -> View {
-    let label = |vk: u32| -> String {
-        if vk == cfg.mod1 || vk == cfg.mod2 {
-            return format!("MOD {}", if vk == cfg.mod1 { 1 } else { 2 });
+/// The vks the overlay draws: F13..F24 then Numpad1..9.
+fn shown_vks() -> impl Iterator<Item = u32> {
+    (0x7C..=0x87u32).chain(0x61..=0x69u32)
+}
+
+fn build_view(cfg: &Config, exe: Option<&str>, layers: u16, hot: u32) -> View {
+    // MO keys show up as "MO n" whether they come from [settings] or a binding
+    let is_mo = |b: &crate::config::Binding| -> Option<u8> {
+        match &b.action {
+            Action::Mo(n) => Some(*n),
+            _ => None,
         }
-        cfg.lookup(exe, layer, vk)
-            .map(|b| b.label.clone())
-            .unwrap_or_default()
     };
+    let label = |vk: u32| -> String {
+        if let Some(n) = cfg.mo_keys.get(&vk) {
+            return format!("MO {n}");
+        }
+        match cfg.lookup(exe, layers, vk) {
+            Some(b) => is_mo(&b)
+                .map(|n| format!("MO {n}"))
+                .unwrap_or(b.label.clone()),
+            None => String::new(),
+        }
+    };
+
+    let mut hot_vks: HashSet<u32> = HashSet::new();
+    if hot != 0 {
+        hot_vks.insert(hot);
+    }
+    for vk in shown_vks() {
+        let mo = cfg
+            .mo_keys
+            .get(&vk)
+            .copied()
+            .or_else(|| cfg.lookup(exe, layers, vk).and_then(|b| is_mo(&b)));
+        if let Some(n) = mo {
+            if layers & layer_bit(n) != 0 {
+                hot_vks.insert(vk);
+            }
+        }
+    }
+
     View {
         exe: exe.unwrap_or("default").to_string(),
-        layer,
+        layer: active_layer(layers),
         cells: std::array::from_fn(|i| label(0x7C + i as u32)),
         knobs: std::array::from_fn(|r| std::array::from_fn(|c| label(0x61 + (r * 3 + c) as u32))),
         hot,
-        mod1: cfg.mod1,
-        mod2: cfg.mod2,
-        m1,
-        m2,
+        hot_vks,
         acrylic: cfg.overlay_acrylic,
+    }
+}
+
+/// base is grey; the momentary layers cycle through the three accents.
+fn accent_index(layer: u8) -> usize {
+    if layer == 0 {
+        0
+    } else {
+        1 + (layer as usize - 1) % 3
     }
 }
 
@@ -146,9 +220,10 @@ fn key_color() -> COLORREF {
     rgb(2, 2, 2)
 }
 
-unsafe fn show_overlay(ov: HWND, cfg: &Config) {
+/// Resting position and size of the overlay in physical pixels.
+unsafe fn target_geom(cfg: &Config) -> (i32, i32, i32, i32) {
     let s = scale();
-    let (w, h) = (px(OV_W, s), px(cfg.overlay_height, s));
+    let (w, h) = (px(cfg.overlay_width, s), px(cfg.overlay_height, s));
     let mut wa = RECT::default();
     let _ = SystemParametersInfoW(
         SPI_GETWORKAREA,
@@ -180,6 +255,25 @@ unsafe fn show_overlay(ov: HWND, cfg: &Config) {
             (x, y)
         }
     };
+    (x, y, w, h)
+}
+
+unsafe fn cancel_anim(hwnd: HWND) {
+    if let Ok(mut g) = ANIM.lock() {
+        *g = None;
+    }
+    let _ = KillTimer(Some(hwnd), T_ANIM);
+}
+
+unsafe fn start_anim(hwnd: HWND, anim: Anim) {
+    if let Ok(mut g) = ANIM.lock() {
+        *g = Some(anim);
+    }
+    SetTimer(Some(hwnd), T_ANIM, ANIM_FRAME_MS, None);
+}
+
+unsafe fn show_overlay(hwnd: HWND, ov: HWND, cfg: &Config) {
+    let (x, y, w, h) = target_geom(cfg);
     if cfg.overlay_acrylic {
         let _ = SetLayeredWindowAttributes(ov, key_color(), 255, LWA_ALPHA | LWA_COLORKEY);
         set_accent(ov, 4, cfg.overlay_tint, cfg.overlay_opacity);
@@ -187,23 +281,137 @@ unsafe fn show_overlay(ov: HWND, cfg: &Config) {
         let _ = SetLayeredWindowAttributes(ov, COLORREF(0), cfg.overlay_opacity, LWA_ALPHA);
         set_accent(ov, 0, (0, 0, 0), 0);
     }
-    let _ = SetWindowPos(
-        ov,
-        Some(HWND_TOPMOST),
-        x,
-        y,
-        w,
-        h,
-        SWP_NOACTIVATE | SWP_SHOWWINDOW,
-    );
+    let visible = IsWindowVisible(ov).as_bool();
+    // Some(true) = hiding, Some(false) = showing
+    let anim = ANIM.lock().ok().and_then(|g| g.as_ref().map(|a| a.hide));
+    if visible && anim.is_none() {
+        // already parked at the resting spot (or was just moved there)
+        let _ = SetWindowPos(
+            ov,
+            Some(HWND_TOPMOST),
+            x,
+            y,
+            w,
+            h,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+    } else if visible && anim == Some(false) {
+        // already sliding in; let it finish instead of restarting on every refresh
+    } else {
+        // hidden -> rise from below; mid-animation (e.g. still hiding) -> continue from here
+        let from = if visible {
+            let mut rc = RECT::default();
+            if GetWindowRect(ov, &mut rc).is_ok() {
+                rc.top
+            } else {
+                y + px(SLIDE, scale())
+            }
+        } else {
+            y + px(SLIDE, scale())
+        };
+        start_anim(
+            hwnd,
+            Anim {
+                x,
+                w,
+                h,
+                from,
+                to: y,
+                hide: false,
+                start: Instant::now(),
+                dur: SHOW_SECS,
+            },
+        );
+        let _ = SetWindowPos(
+            ov,
+            Some(HWND_TOPMOST),
+            x,
+            from,
+            w,
+            h,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+    }
+    let s = scale();
     let r = px(14, s);
     let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, r, r);
     let _ = SetWindowRgn(ov, Some(rgn), false);
 }
 
+/// Slide down past the resting spot, then hide when the animation finishes.
+unsafe fn hide_overlay(hwnd: HWND, ov: HWND, cfg: &Config) {
+    if !IsWindowVisible(ov).as_bool()
+        || ANIM.lock().ok().and_then(|g| g.as_ref().map(|a| a.hide)) == Some(true)
+    {
+        return;
+    }
+    let (x, y, w, h) = target_geom(cfg);
+    let mut rc = RECT::default();
+    let from = if GetWindowRect(ov, &mut rc).is_ok() {
+        rc.top
+    } else {
+        y
+    };
+    start_anim(
+        hwnd,
+        Anim {
+            x,
+            w,
+            h,
+            from,
+            to: y + px(SLIDE, scale()),
+            hide: true,
+            start: Instant::now(),
+            dur: HIDE_SECS,
+        },
+    );
+}
+
+/// One animation frame; hides the window when a hide animation reaches its end.
+unsafe fn anim_step(hwnd: HWND) {
+    let Some(ov) = overlay_hwnd() else {
+        cancel_anim(hwnd);
+        return;
+    };
+    // copy the frame out and drop the lock before touching window APIs
+    let frame = {
+        let Ok(mut g) = ANIM.lock() else { return };
+        let Some(a) = g.as_mut() else {
+            let _ = KillTimer(Some(hwnd), T_ANIM);
+            return;
+        };
+        let t = (a.start.elapsed().as_secs_f32() / a.dur).min(1.0);
+        let k = if a.hide {
+            ease_in_back(t)
+        } else {
+            ease_out_back(t)
+        };
+        let y = a.from + ((a.to - a.from) as f32 * k).round() as i32;
+        (a.x, y, a.w, a.h, a.hide, t >= 1.0)
+    };
+    let _ = SetWindowPos(
+        ov,
+        Some(HWND_TOPMOST),
+        frame.0,
+        frame.1,
+        frame.2,
+        frame.3,
+        SWP_NOACTIVATE,
+    );
+    if frame.5 {
+        if frame.4 {
+            let _ = ShowWindow(ov, SW_HIDE);
+        }
+        if let Ok(mut g) = ANIM.lock() {
+            *g = None;
+        }
+        let _ = KillTimer(Some(hwnd), T_ANIM);
+    }
+}
+
 pub unsafe fn on_overlay(hwnd: HWND, fired: u32) {
     let Some(ov) = overlay_hwnd() else { return };
-    let Some((cfg, m1, m2)) = snapshot() else {
+    let Some((cfg, layers, held)) = snapshot() else {
         return;
     };
     let mode = if OVERLAY_FORCE.load(Ordering::Relaxed) {
@@ -212,27 +420,30 @@ pub unsafe fn on_overlay(hwnd: HWND, fired: u32) {
         cfg.overlay
     };
     if mode == OverlayMode::Off {
+        cancel_anim(hwnd);
         let _ = ShowWindow(ov, SW_HIDE);
         return;
     }
-    let mods = m1 || m2;
+    // Held or latched: either way a layer is active. Only a physically held MO
+    // key pins the overlay open; a latched layer just flashes with each action
+    // and then hides again.
+    let active = layers != 0;
     let visible = IsWindowVisible(ov).as_bool();
     let want_show =
-        mode == OverlayMode::Always || mods || (mode == OverlayMode::Flash && fired != 0);
+        mode == OverlayMode::Always || active || (mode == OverlayMode::Flash && fired != 0);
     if !want_show && !visible {
         return;
     }
 
     let exe = foreground_exe();
-    let layer = (m1 as usize) | ((m2 as usize) << 1);
     if let Ok(mut g) = VIEW.lock() {
-        *g = Some(build_view(&cfg, exe.as_deref(), layer, fired, m1, m2));
+        *g = Some(build_view(&cfg, exe.as_deref(), layers, fired));
     }
 
     if want_show {
-        show_overlay(ov, &cfg);
+        show_overlay(hwnd, ov, &cfg);
     }
-    if mode == OverlayMode::Always || mods {
+    if mode == OverlayMode::Always || held {
         let _ = KillTimer(Some(hwnd), T_HIDE);
     } else {
         SetTimer(Some(hwnd), T_HIDE, cfg.overlay_hide_ms.max(50), None);
@@ -311,14 +522,14 @@ unsafe fn paint(hdc: HDC, w: i32, h: i32, view: Option<&View>) {
     };
 
     SetBkMode(hdc, TRANSPARENT);
-    let (ar, ag, ab) = ACCENT[v.layer];
+    let (ar, ag, ab) = ACCENT[accent_index(v.layer)];
     let accent = rgb(ar, ag, ab);
     let normal = rgb(236, 236, 240);
     let dim = rgb(130, 130, 140);
 
-    let f_title = mkfont(p(15), 700, q);
+    let f_title = mkfont(p(18), 700, q);
     let f_key = mkfont(p(11), 400, q);
-    let f_lbl = mkfont(p(13), 600, q);
+    let f_lbl = mkfont(p(16), 400, q);
     let pen = CreatePen(PS_SOLID, p(1).max(1), rgb(86, 86, 98));
     let hot_br = CreateSolidBrush(rgb(46, 64, 108));
     let hot_obj: HGDIOBJ = hot_br.into();
@@ -344,7 +555,7 @@ unsafe fn paint(hdc: HDC, w: i32, h: i32, view: Option<&View>) {
     SetTextColor(hdc, accent);
     text(
         hdc,
-        &LAYER_NAMES[v.layer].to_uppercase(),
+        &layer_name(v.layer).to_uppercase(),
         RECT {
             left: w - p(130),
             top: p(6),
@@ -354,8 +565,10 @@ unsafe fn paint(hdc: HDC, w: i32, h: i32, view: Option<&View>) {
         DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
     );
 
-    // 4x3 key grid; rows share the space between the header and the bottom margin
-    let (gx, gy, cw) = (p(14), p(44), p(100));
+    // 4x3 key grid; columns share the space left of the fixed knob cluster
+    let (gx, gy) = (p(14), p(44));
+    let knob_w = p(220);
+    let cw = ((w - gx - p(16) - knob_w - p(14)) / 4).max(p(60));
     let ch = ((h - gy - p(14)) / 3).max(p(48));
     for i in 0..12usize {
         let (r, c) = (i as i32 / 4, i as i32 % 4);
@@ -366,7 +579,7 @@ unsafe fn paint(hdc: HDC, w: i32, h: i32, view: Option<&View>) {
             right: gx + (c + 1) * cw,
             bottom: gy + (r + 1) * ch,
         };
-        let hot = vk == v.hot || (vk == v.mod1 && v.m1) || (vk == v.mod2 && v.m2);
+        let hot = v.hot_vks.contains(&vk);
         SelectObject(hdc, if hot { hot_obj } else { null_obj });
         let _ = Rectangle(hdc, rc.left, rc.top, rc.right + 1, rc.bottom + 1);
 
@@ -398,13 +611,13 @@ unsafe fn paint(hdc: HDC, w: i32, h: i32, view: Option<&View>) {
         );
     }
 
-    // 3 knobs: [ccw label] (press) [cw label]
-    let kx = gx + 4 * cw + p(16);
+    // 3 knobs: [ccw label] (press) [cw label], anchored to the right edge
+    let kx = w - p(14) - knob_w;
     for r in 0..3usize {
         let top = gy + r as i32 * ch;
         let (cx, cy, rad) = (kx + p(110), top + ch / 2 - p(6), p(27));
         let base_vk = 0x61 + (r as u32) * 3;
-        let hot_of = |c: u32| v.hot == base_vk + c;
+        let hot_of = |c: u32| v.hot_vks.contains(&(base_vk + c));
 
         SelectObject(hdc, if hot_of(1) { hot_obj } else { null_obj });
         let _ = Ellipse(hdc, cx - rad, cy - rad, cx + rad, cy + rad);
@@ -526,18 +739,20 @@ pub unsafe fn on_timer(hwnd: HWND, id: usize) {
     match id {
         T_HIDE => {
             let _ = KillTimer(Some(hwnd), T_HIDE);
-            let mods = snapshot().map(|(_, a, b)| a || b).unwrap_or(false);
-            if !mods && !OVERLAY_FORCE.load(Ordering::Relaxed) {
-                let always = snapshot()
-                    .map(|(c, _, _)| c.overlay == OverlayMode::Always)
-                    .unwrap_or(false);
-                if !always {
+            // A latched layer does not keep the overlay up; only a mod key
+            // that is still physically held does.
+            if let Some((cfg, _, held)) = snapshot() {
+                if !held
+                    && !OVERLAY_FORCE.load(Ordering::Relaxed)
+                    && cfg.overlay != OverlayMode::Always
+                {
                     if let Some(ov) = overlay_hwnd() {
-                        let _ = ShowWindow(ov, SW_HIDE);
+                        hide_overlay(hwnd, ov, &cfg);
                     }
                 }
             }
         }
+        T_ANIM => anim_step(hwnd),
         T_HOT => {
             let _ = KillTimer(Some(hwnd), T_HOT);
             if let Ok(mut g) = VIEW.lock() {

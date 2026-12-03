@@ -89,17 +89,26 @@ pub unsafe fn remove_tray(hwnd: HWND) {
 
 pub fn reload() {
     let Some(path) = CFG_PATH.get() else { return };
-    match config::load(path) {
-        Ok(c) => {
+    match config::load_with(path, &crate::user::names()) {
+        Ok((c, warnings)) => {
             if let Ok(mut g) = RT.lock() {
                 if let Some(rt) = g.as_mut() {
                     rt.cfg = Arc::new(c);
                     rt.held.clear();
-                    rt.m1 = false;
-                    rt.m2 = false;
+                    rt.mo.clear();
+                    rt.layers = 0;
+                    rt.latch = 0;
                 }
             }
-            tray_tip("Config reloaded");
+            if warnings.is_empty() {
+                tray_tip("Config reloaded");
+            } else {
+                tray_tip(&format!("Config reloaded ({} warnings)", warnings.len()));
+                warnbox(&format!(
+                    "Some settings or bindings were ignored:\n\n{}",
+                    warnings.join("\n")
+                ));
+            }
             post_overlay(0);
         }
         Err(e) => msgbox(&e),
@@ -112,8 +121,9 @@ pub fn toggle_pause() {
         let Some(rt) = g.as_mut() else { return };
         rt.paused = !rt.paused;
         rt.held.clear();
-        rt.m1 = false;
-        rt.m2 = false;
+        rt.mo.clear();
+        rt.layers = 0;
+        rt.latch = 0;
         rt.paused
     };
     tray_tip(if paused {

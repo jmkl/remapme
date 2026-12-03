@@ -6,6 +6,9 @@ edition = "2024"
 [dependencies]
 toml = "0.8"
 
+[dev-dependencies]
+serde_json = "1"
+
 [dependencies.windows]
 path = "../windows-rs/crates/libs/windows"
 features = [

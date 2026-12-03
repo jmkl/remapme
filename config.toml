@@ -5,6 +5,7 @@
 #   F13 = "Label|action"
 #   F13 = { label = "Label", action = "action" }      # `detail` / `cmd` also accepted
 #   F13 = { label = "Vol", action = "{Volume_Up}", repeat = true }  # fire on key repeat
+#   F13 = { label = "Hue", action = { key = "batchplay", value = "hue:-1" } }
 #
 # Actions:
 #   {Volume_Up} ^+n #{PgUp} abc    send keys, AutoHotkey style:
@@ -13,31 +14,61 @@
 #   sound:path/to/file.mp3         play audio (relative to this file)
 #   run:"C:/path/app.exe" args     start a program
 #   call:cycleapp+ / cycleapp-     built-ins (also: call:reload, call:pause)
+#   MO(1) / M(1)                   QMK's momentary layer: that layer while the
+#                                  key is held (call:mo1 spells it too)
+#   call:layer                     latch the layer: base -> M1 -> M2 -> base
+#   call:layer0 / call:layer5       force a layer (0 = base, up to 15)
+#   batchplay:<channel>:<delta>    nudge the selected Hue/Saturation, Color Balance
+#                                  or Exposure layer (see "knob adjustments" below)
+#   batchplay:{...} / [{...}]      run raw Photoshop batchPlay command(s)
 #   ""  or  none                   swallow the key, do nothing
+#
+# Include:
+#   include = ["apps/photoshop.toml"]   pull in other config files (see below)
 #
 # Tables:
 #   [default]                      fallback profile
-#   ["photoshop.exe"]              base layer for that exe (quote it: the dot!)
-#   ["photoshop.exe".mod1]         layer while MOD_1 is held
-#   ["photoshop.exe".mod2]         layer while MOD_2 is held
-#   ["photoshop.exe".mod12]        layer while both are held
+#   ["photoshop.exe"]              base layer (layer 0) for that exe (quote it: the dot!)
+#   ["photoshop.exe".M1]           layer 1 (M1..M15); mod1/mod2 still work as aliases
+#
+# Layers: 0 = base, then M1..M15. A MO key switches its layer on *while held*,
+# and MO keys can be stacked, so layers nest like QMK (any key can be one):
+#
+#   [default]
+#   F13 = "M1|MO(1)"        # hold F13 -> layer 1
+#   [default.M1]
+#   F14 = "M2|MO(2)"        # F13+F14 -> layers 1+2 active
+#   F15 = "M3|M(3)"         # F13+F15 -> layers 1+3 active
+#
+# Lookup tries the highest active layer first, then the lower ones, then base:
+# F13+F14 reads M2, falls back to M1 where M2 has no binding for that key, then
+# to base. Release F14 and you are back on M1; release F13, back on base.
+# [settings] mod1 = "F24" makes a key MO(1) without any binding at all.
+#
+# Splitting apps into their own files: `include` goes at the top level, before
+# any table, and paths are relative to the file that lists them. Includes can
+# nest, are merged table by table (so ["photoshop.exe"] here and
+# ["photoshop.exe".M1] in an included file form one profile), and on a clash
+# the including file wins. A loop is reported as an error.
+#   include = ["apps/photoshop.toml", "apps/vivaldi.toml"]
+# sound:/run: paths stay relative to this config.toml, not to the include.
 # ---------------------------------------------------------------------------
 
+# include = ["apps/photoshop.toml"]
+
 [settings]
-mod1 = "F24"            # hold = layer 1
-mod2 = "F23"            # hold = layer 2
-# overlay: "off" | "hold" (while a mod key is held) | "flash" (hold + after every action) | "always"
 overlay = "hold"
 overlay_acrylic = true     # false = plain semi-transparent window
 overlay_tint = "#16161a"   # acrylic tint colour (keep it dark, see notes)
 overlay_opacity = 150      # acrylic: tint strength 0..255 (lower = clearer glass)
                            # solid:   whole-window opacity 30..255
 overlay_hide_ms = 1200     # linger after release / flash duration
-overlay_height = 274       # overlay height in 96-dpi units; rows grow/shrink to fit (120..2000)
+overlay_width = 864       # overlay width in 96-dpi units; key columns widen/narrow to fit (240..4000)
+overlay_height = 200       # overlay height in 96-dpi units; rows grow/shrink to fit (120..2000)
 overlay_pos = "bottom-center"  # top-left top-center top-right center-left center center-right
                            # bottom-left bottom-center bottom-right
                            # or an exact screen coordinate: "1000:1200" (x:y, pixels)
-inherit_layers = true   # key unset in a mod layer falls through: app.mod -> default.mod -> app.base -> default.base
+inherit_layers = true   # key unset in a layer falls through: app.M2 -> default.M2 -> app.base -> default.base
 inherit_default = true  # keys missing from an app profile fall back to [default]
 
 # ------------------------------------------------------------------ default
@@ -52,7 +83,9 @@ F19 = "6|6"
 F20 = "=|="
 F21 = "1|1"
 F22 = "2|2"
-# F23 / F24 are MOD_2 / MOD_1 (see [settings]); they never send anything themselves
+F23 = "MO(1)"
+F24 = "MO(2)"
+# F23 / F24 open M1 / M2 while held; they never send anything themselves
 
 Numpad1 = { label = "Vol -", action = "{Volume_Down}", repeat = true }
 Numpad2 = "Mute|{Volume_Mute}"
@@ -66,7 +99,7 @@ Numpad7 = "Vol -|{Volume_Down}"
 Numpad8 = "Mute|{Volume_Mute}"
 Numpad9 = "Vol +|{Volume_Up}"
 
-[default.mod1]
+[default.M1]
 F13 = "Home|{Home}"
 F14 = "Up|{Up}"
 F15 = "End|{End}"
@@ -87,7 +120,7 @@ Numpad7 = "Prev Frame|,"
 Numpad8 = "Play/Pause|{Media_Play_Pause}"
 Numpad9 = "Next Frame|."
 
-["vivaldi.exe".mod1]
+["vivaldi.exe".M1]
 F13 = "Back|!{Left}"
 F14 = "Forward|!{Right}"
 F15 = "Reload|{F5}"
@@ -112,14 +145,12 @@ F21 = "Move 2 Main|#{PgUp}"
 F22 = "Move 2 BG|#{PgDn}"
 F23 = "RedBox|#r"
 F24 = "Save|#s"
-Numpad1 = "Scale -|["
-Numpad2 = "Brush|b"
-Numpad3 = "Scale +|]"
-Numpad7 = "ZoomOut|{WheelDown}"
-Numpad8 = "Scrnsht|{PrintScreen}"
-Numpad9 = "ZoomIn|{WheelUp}"
+# Knob1L/Knob1R ... go here, renamed to the keys your encoder really sends
+# (an unknown key name stops the whole config from loading). Examples at the
+# "knob adjustments (PS)" section near the bottom of this file.
 
-["photoshop.exe".mod1]
+
+["photoshop.exe".M1]
 F13 = "Undo|^z"
 F14 = "Redo|^+z"
 F15 = "Deselect|^d"
@@ -134,6 +165,50 @@ F13 = "Eraser|e"
 F14 = "Lasso|l"
 F15 = "Wand|w"
 F16 = "Move|v"
+
+# ------------------------------------------------------ knob adjustments (PS)
+# `batchplay:<channel>:<delta>` reads the selected adjustment layer, adds the
+# delta, clamps it and writes it back, so a knob only has to say "one step up"
+# or "one step down". Channels:
+#   Hue/Saturation:  hue (-180..180), saturation, lightness (-100..100)
+#   Color Balance:   cyanred, magentagreen, yellowblue (-100..100); append
+#                    @shadows or @highlights, default is midtones
+#   Exposure:        exposure/ev (-20..20, 0.05 per step), offset (-0.5..0.5,
+#                    0.005 per step), gamma (0.01..9.99, 0.05 per step)
+# Rename Knob1L/Knob1R ... to the keys your encoder actually sends, and put
+# the lines inside the existing ["photoshop.exe"] table above (before its
+# .M1 header), then drop the leading "#":
+#
+# Knob1L = { label = "Hue -1", action = "batchplay:hue:-1", repeat = true }
+# Knob1R = { label = "Hue +1", action = "batchplay:hue:+1", repeat = true }
+# Knob2L = { label = "Sat -1", action = "batchplay:saturation:-1", repeat = true }
+# Knob2R = { label = "Sat +1", action = "batchplay:saturation:+1", repeat = true }
+# Knob3L = { label = "Light -1", action = "batchplay:lightness:-1", repeat = true }
+# Knob3R = { label = "Light +1", action = "batchplay:lightness:+1", repeat = true }
+# On an Exposure layer the same knobs do:
+# Knob1L = { label = "EV -0.05",  action = "batchplay:exposure:-1", repeat = true }
+# Knob1R = { label = "EV +0.05",  action = "batchplay:exposure:+1", repeat = true }
+# Knob2L = { label = "Off -0.005", action = "batchplay:offset:-1",  repeat = true }
+# Knob2R = { label = "Off +0.005", action = "batchplay:offset:+1",  repeat = true }
+# Knob3L = { label = "Gamma -",   action = "batchplay:gamma:-1",    repeat = true }
+# Knob3R = { label = "Gamma +",   action = "batchplay:gamma:+1",    repeat = true }
+#
+# A button that latches the layer instead of holding a MO key (base -> M1 ->
+# M2 -> base); the overlay marks the active column:
+# Numpad5 = "Cycle Layer|call:layer"
+# One button per layer, for a direct jump (0 = base, 1..15 = M1..M15).
+# Forcing also drops a MO key stuck held by a missed key-up:
+# Numpad4 = "Base|call:layer0"
+# Numpad5 = "M1|call:layer1"
+# Numpad6 = "M5|call:layer5"
+#
+# MO keys can be any key at all — hold it and that layer is active:
+# F21 = "MO 3|call:mo3"
+# with matching ["photoshop.exe".M3] / [default.M3] tables.
+#
+# Color Balance and Exposure use the same three knobs too (see the channel
+# list above). Raw batchPlay works too (single-quoted TOML keeps the JSON quotes):
+# F20 = 'Copy Merged|batchplay:{"_obj":"copyMerged"}'
 
 # ------------------------------------------------------------------- fpilot
 ["fpilot.exe"]

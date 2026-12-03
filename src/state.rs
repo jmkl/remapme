@@ -13,6 +13,8 @@ use std::{
     thread,
 };
 
+use std::collections::HashMap;
+
 use crate::config::{Binding, Config};
 use windows::{
     Win32::{
@@ -42,8 +44,13 @@ use windows::{
 
 pub struct Runtime {
     pub cfg: Arc<Config>,
-    pub m1: bool,
-    pub m2: bool,
+    /// bit n set = MO(n) key held right now
+    pub layers: u16,
+    /// key -> layer it switched on, so key-up releases the right one even when
+    /// the key is bound to a different MO() in the layer it just opened
+    pub mo: HashMap<u32, u8>,
+    /// latched layer set by `call:layer<N>`: 0 or one bit
+    pub latch: u16,
     pub held: HashSet<u32>, // keys whose key-down we swallowed (so we also swallow key-up / repeats)
     pub paused: bool,
 }
@@ -51,6 +58,9 @@ pub struct Runtime {
 pub struct Job {
     pub binding: Arc<Binding>,
     pub ctx: String,
+    pub exe: Option<String>,
+    pub layer: u8,
+    pub vk: u32,
 }
 
 pub static RT: Mutex<Option<Runtime>> = Mutex::new(None);
@@ -118,10 +128,31 @@ pub fn post_command(id: usize) {
 
 /// Copy what we need out of RT and drop the lock before touching any window API
 /// (window calls can pump messages -> re-enter the hook -> deadlock on the mutex).
-pub fn snapshot() -> Option<(Arc<Config>, bool, bool)> {
+///
+/// Returns the config, the active layer bits (held MO keys or the latch) and
+/// whether a MO key is actually held — the overlay uses the last one to decide
+/// whether to keep itself open.
+pub fn snapshot() -> Option<(Arc<Config>, u16, bool)> {
     let g = RT.lock().ok()?;
     let rt = g.as_ref()?;
-    Some((rt.cfg.clone(), rt.m1, rt.m2))
+    Some((rt.cfg.clone(), effective(rt), rt.layers != 0))
+}
+
+/// Held MO layers plus the latched layer, as a bitmask.
+pub fn effective(rt: &Runtime) -> u16 {
+    rt.layers | rt.latch
+}
+
+pub fn layer_bit(n: u8) -> u16 {
+    1 << (n.min(15) as u16)
+}
+
+/// Highest active layer; 0 (base) when nothing is held or latched.
+pub fn active_layer(layers: u16) -> u8 {
+    (0..16u8)
+        .rev()
+        .find(|n| layers & layer_bit(*n) != 0)
+        .unwrap_or(0)
 }
 
 pub fn msgbox(text: &str) {
@@ -131,6 +162,18 @@ pub fn msgbox(text: &str) {
             &HSTRING::from(text),
             w!("Macropad remapper"),
             MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+/// Non-fatal alert: the app keeps running with the parts that did load.
+pub fn warnbox(text: &str) {
+    unsafe {
+        MessageBoxW(
+            None,
+            &HSTRING::from(text),
+            w!("Macropad remapper"),
+            MB_OK | MB_ICONWARNING,
         );
     }
 }
