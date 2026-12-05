@@ -9,6 +9,7 @@ mod overlay;
 mod send;
 mod state;
 mod user;
+pub use menu::tray_tip;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -250,6 +251,9 @@ fn worker(rx: mpsc::Receiver<Job>) {
 }
 
 // --------------------------------------------------------------------- main
+pub fn config_dir() -> Option<PathBuf> {
+    config_path()?.parent().map(Path::to_path_buf)
+}
 
 /// %USERPROFILE%\.config\remapme\config.toml, created from the bundled default on first run.
 fn config_path() -> Option<PathBuf> {
@@ -269,6 +273,40 @@ fn config_path() -> Option<PathBuf> {
     Some(file)
 }
 
+// ------------------------------------------------------------- host controls
+
+/// Reloads the remapper's configuration, like the tray's "Reload config" item.
+///
+/// This can be called from any thread. Loading and any warning dialogs run on
+/// the remapper's window thread.
+pub fn reload_config() {
+    post_command(menu::ID_RELOAD);
+}
+
+/// Opens the active configuration in Notepad, like the tray's "Open config".
+/// This can be called from any thread.
+pub fn open_config() {
+    post_command(menu::ID_OPEN);
+}
+
+/// Toggles whether key remapping is paused and returns the new paused state.
+/// This can be called from any thread.
+pub fn toggle_pause() -> bool {
+    menu::toggle_pause()
+}
+
+/// Toggles the tray's "Always show overlay" option and returns the new state.
+/// The flag changes immediately; repainting is forwarded to the window thread.
+pub fn toggle_always_overlay() -> bool {
+    overlay::toggle_force()
+}
+
+/// Stops the remapper, like its tray's "Exit" item. When remapme is embedded,
+/// this stops only the remapper; the host application keeps running.
+pub fn exit() {
+    post_command(menu::ID_EXIT);
+}
+
 /// Collects user action handlers before the remapper starts.
 ///
 /// ```no_run
@@ -280,16 +318,32 @@ fn config_path() -> Option<PathBuf> {
 /// ```
 pub struct Builder {
     handlers: HashMap<String, user::Handler>,
+    tray: bool,
 }
 
 /// Starts building a remapper with user-space actions.
 pub fn builder() -> Builder {
     Builder {
         handlers: HashMap::new(),
+        tray: true,
     }
 }
 
 impl Builder {
+    /// Shows remapme's own notification-area icon and menu. This is enabled by
+    /// default; disable it when the host application provides its own tray.
+    ///
+    /// The remapper still runs normally without its icon, and all tray
+    /// operations remain available through the public control functions.
+    ///
+    /// ```no_run
+    /// remapme::builder().tray(false).spawn();
+    /// ```
+    pub fn tray(mut self, enabled: bool) -> Self {
+        self.tray = enabled;
+        self
+    }
+
     /// Registers a namespace, e.g. `"batchplay"`. Bindings whose action starts
     /// with `<name>:` are then delivered to `handler` instead of being parsed
     /// as send strings. Names are case-insensitive and cannot shadow the
@@ -381,14 +435,15 @@ impl Builder {
         self
     }
 
-    /// Loads the config and starts the tray, overlay, hook and worker. Blocks
-    /// until the message loop exits.
+    /// Loads the config and starts the overlay, hook and worker, plus the tray
+    /// when enabled. Blocks until the message loop exits.
     pub fn spawn(self) {
+        let show_tray = self.tray;
         if user::install(self.handlers).is_err() {
             msgbox("remapme::spawn() can only be called once");
             return;
         }
-        run_app();
+        run_app(show_tray);
     }
 }
 
@@ -398,7 +453,7 @@ pub fn spawn() {
     builder().spawn();
 }
 
-fn run_app() {
+fn run_app(show_tray: bool) {
     let path = std::env::args_os()
         .nth(1)
         .map(PathBuf::from)
@@ -433,12 +488,12 @@ fn run_app() {
         paused: false,
     });
 
-    if let Err(e) = unsafe { run() } {
+    if let Err(e) = unsafe { run(show_tray) } {
         msgbox(&e.to_string());
     }
 }
 
-unsafe fn run() -> Result<()> {
+unsafe fn run(show_tray: bool) -> Result<()> {
     let _ = SetProcessDPIAware(); // crisp overlay text instead of bitmap-stretched
     let hinst: HINSTANCE = GetModuleHandleW(None)?.into();
     let class = w!("MacropadRemapperWnd");
@@ -467,11 +522,13 @@ unsafe fn run() -> Result<()> {
         None,
     )?;
     TRAY.store(hwnd.0 as isize, Ordering::Relaxed);
-    TASKBAR_MSG.store(
-        RegisterWindowMessageW(w!("TaskbarCreated")),
-        Ordering::Relaxed,
-    );
-    menu::add_tray(hwnd);
+    if show_tray {
+        TASKBAR_MSG.store(
+            RegisterWindowMessageW(w!("TaskbarCreated")),
+            Ordering::Relaxed,
+        );
+        menu::add_tray(hwnd);
+    }
 
     let ov = overlay::create_overlay(hinst)?;
     OVERLAY.store(ov.0 as isize, Ordering::Relaxed);
@@ -496,5 +553,13 @@ unsafe fn run() -> Result<()> {
 
     let _ = UnhookWinEvent(fg_hook);
     let _ = UnhookWindowsHookEx(hook);
+    // Standalone exit would let process teardown handle this. An embedded host
+    // keeps running, so explicitly destroy the overlay and invalidate both
+    // window handles when only the remapper is exiting.
+    if let Some(ov) = overlay_hwnd() {
+        let _ = DestroyWindow(ov);
+    }
+    OVERLAY.store(0, Ordering::Relaxed);
+    TRAY.store(0, Ordering::Relaxed);
     Ok(())
 }

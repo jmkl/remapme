@@ -68,7 +68,7 @@ pub static TX: OnceLock<mpsc::Sender<Job>> = OnceLock::new();
 pub static CFG_PATH: OnceLock<PathBuf> = OnceLock::new();
 pub static TRAY: AtomicIsize = AtomicIsize::new(0);
 pub static OVERLAY: AtomicIsize = AtomicIsize::new(0);
-pub static OVERLAY_FORCE: AtomicBool = AtomicBool::new(true);
+pub static OVERLAY_FORCE: AtomicBool = AtomicBool::new(false);
 pub static TASKBAR_MSG: AtomicU32 = AtomicU32::new(0);
 
 /// posted to the tray window; wparam = vk that just fired (0 = just refresh)

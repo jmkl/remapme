@@ -115,10 +115,14 @@ pub fn reload() {
     }
 }
 
-pub fn toggle_pause() {
+pub fn toggle_pause() -> bool {
     let paused = {
-        let Ok(mut g) = RT.lock() else { return };
-        let Some(rt) = g.as_mut() else { return };
+        let Ok(mut g) = RT.lock() else {
+            return false;
+        };
+        let Some(rt) = g.as_mut() else {
+            return false;
+        };
         rt.paused = !rt.paused;
         rt.held.clear();
         rt.mo.clear();
@@ -131,6 +135,7 @@ pub fn toggle_pause() {
     } else {
         "Macropad remapper"
     });
+    paused
 }
 
 pub unsafe fn show_menu(hwnd: HWND) {
@@ -204,8 +209,12 @@ pub unsafe extern "system" fn wndproc(
             match wparam.0 & 0xFFFF {
                 ID_RELOAD => reload(),
                 ID_OPEN => open_config(),
-                ID_PAUSE => toggle_pause(),
-                ID_OVERLAY => overlay::toggle_force(hwnd),
+                ID_PAUSE => {
+                    toggle_pause();
+                }
+                ID_OVERLAY => {
+                    crate::toggle_always_overlay();
+                }
                 ID_EXIT => {
                     remove_tray(hwnd);
                     let _ = DestroyWindow(hwnd);

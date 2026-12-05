@@ -62,40 +62,45 @@ impl Default for Profile {
     }
 }
 
-/// Where the overlay is placed. Named positions are relative to the monitor work area;
-/// `Exact` is a raw screen coordinate in physical pixels.
+/// Which cheat-sheet the overlay draws.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum OverlayPos {
-    TopLeft,
-    TopCenter,
-    TopRight,
-    CenterLeft,
-    Center,
-    CenterRight,
+pub enum OverlayLayout {
+    /// The 4x3 macropad grid: F13..F24 and Numpad1..9.
+    Macropad,
+    /// A which-key style list of every key bound in the active layer.
+    List,
+}
+
+fn parse_layout(s: &str) -> Option<OverlayLayout> {
+    Some(
+        match s.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+            "macropad" | "pad" | "grid" => OverlayLayout::Macropad,
+            "list" | "keys" | "which-key" | "whichkey" => OverlayLayout::List,
+            _ => return None,
+        },
+    )
+}
+
+/// Where the overlay is anchored: a corner of the foreground app's monitor, or
+/// an exact position in physical pixels relative to that monitor's top-left.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OverlayAlign {
     BottomLeft,
-    BottomCenter,
     BottomRight,
     Exact(i32, i32),
 }
 
-fn parse_pos(s: &str) -> Option<OverlayPos> {
-    let t = s.trim().to_ascii_lowercase();
+fn parse_align(s: &str) -> Option<OverlayAlign> {
+    let t = s.trim().to_ascii_lowercase().replace('_', "-");
     if let Some((x, y)) = t.split_once(':') {
-        return Some(OverlayPos::Exact(
+        return Some(OverlayAlign::Exact(
             x.trim().parse().ok()?,
             y.trim().parse().ok()?,
         ));
     }
-    Some(match t.replace('_', "-").as_str() {
-        "top-left" => OverlayPos::TopLeft,
-        "top-center" | "top" | "center-top" => OverlayPos::TopCenter,
-        "top-right" => OverlayPos::TopRight,
-        "center-left" | "left" | "middle-left" => OverlayPos::CenterLeft,
-        "center" | "middle" => OverlayPos::Center,
-        "center-right" | "right" | "middle-right" => OverlayPos::CenterRight,
-        "bottom-left" => OverlayPos::BottomLeft,
-        "bottom-center" | "bottom" | "center-bottom" => OverlayPos::BottomCenter,
-        "bottom-right" => OverlayPos::BottomRight,
+    Some(match t.as_str() {
+        "bottom-left" | "left" => OverlayAlign::BottomLeft,
+        "bottom-right" | "right" => OverlayAlign::BottomRight,
         _ => return None,
     })
 }
@@ -112,13 +117,22 @@ pub enum OverlayMode {
 
 pub struct Config {
     pub overlay: OverlayMode,
+    pub overlay_layout: OverlayLayout,
+    pub overlay_align: OverlayAlign,
     pub overlay_opacity: u8,
     pub overlay_acrylic: bool,
     pub overlay_tint: (u8, u8, u8),
     pub overlay_hide_ms: u32,
+    /// GDI font family for the overlay text, e.g. "Segoe UI", "Bahnschrift".
+    /// Empty means the default family.
+    pub overlay_font: String,
+    /// macropad only: resting width/height in logical pixels
     pub overlay_width: i32,
     pub overlay_height: i32,
-    pub overlay_pos: OverlayPos,
+    /// list layout only: fixed resting width/height in logical pixels. A
+    /// positive pair switches the list off its content-measured size; `(0, 0)`
+    /// keeps the content-measured behaviour.
+    pub list_overlay_size: (i32, i32),
     /// keys that switch a layer on while held, from `[settings]` (`mod1`, `m5`, ...)
     pub mo_keys: HashMap<u32, u8>,
     pub inherit_default: bool,
@@ -188,14 +202,17 @@ pub fn load_with(path: &Path, user_actions: &[String]) -> Result<(Config, Vec<St
 
     let mut warnings: Vec<String> = Vec::new();
     let mut cfg = Config {
-        overlay: OverlayMode::Hold,
+        overlay: OverlayMode::Flash,
+        overlay_layout: OverlayLayout::Macropad,
+        overlay_align: OverlayAlign::BottomRight,
         overlay_opacity: 225,
         overlay_acrylic: true,
         overlay_tint: (22, 22, 26),
         overlay_hide_ms: 1200,
+        overlay_font: "Segoe UI".to_string(),
         overlay_width: 664,
         overlay_height: 274,
-        overlay_pos: OverlayPos::BottomRight,
+        list_overlay_size: (0, 0),
         mo_keys: HashMap::new(),
         inherit_default: true,
         inherit_layers: true,
@@ -239,6 +256,21 @@ pub fn load_with(path: &Path, user_actions: &[String]) -> Result<(Config, Vec<St
                             }
                         }
                     }
+                    ("overlay_layout" | "layout", toml::Value::String(s)) => {
+                        match parse_layout(s) {
+                            Some(l) => cfg.overlay_layout = l,
+                            None => warnings.push(format!(
+                                "[settings] overlay_layout: expected macropad or list, got `{s}`"
+                            )),
+                        }
+                    }
+                    ("overlay_align" | "align", toml::Value::String(s)) => match parse_align(s) {
+                        Some(a) => cfg.overlay_align = a,
+                        None => warnings.push(format!(
+                            "[settings] overlay_align: expected bottom-left, bottom-right \
+                             or \"x:y\", got `{s}`"
+                        )),
+                    },
                     ("overlay_opacity", toml::Value::Integer(n)) => {
                         cfg.overlay_opacity = (*n).clamp(30, 255) as u8
                     }
@@ -252,20 +284,38 @@ pub fn load_with(path: &Path, user_actions: &[String]) -> Result<(Config, Vec<St
                     ("overlay_hide_ms", toml::Value::Integer(n)) => {
                         cfg.overlay_hide_ms = (*n).clamp(0, 60_000) as u32
                     }
+                    ("overlay_font", toml::Value::String(s)) => {
+                        let f = s.trim().to_string();
+                        cfg.overlay_font = if f.is_empty() {
+                            "Segoe UI".to_string()
+                        } else {
+                            f
+                        };
+                    }
                     ("overlay_width", toml::Value::Integer(n)) => {
                         cfg.overlay_width = (*n).clamp(240, 4000) as i32
                     }
                     ("overlay_height", toml::Value::Integer(n)) => {
                         cfg.overlay_height = (*n).clamp(120, 2000) as i32
                     }
-                    ("overlay_pos", toml::Value::String(s)) => match parse_pos(s) {
-                        Some(p) => cfg.overlay_pos = p,
-                        None => warnings.push(format!(
-                            "[settings] overlay_pos: expected top-left, top-center, top-right, \
-                             center-left, center, center-right, bottom-left, bottom-center, \
-                             bottom-right or \"x:y\", got `{s}`"
-                        )),
-                    },
+                    ("list_overlay_size", toml::Value::Array(items)) => {
+                        let mut nums = [0i32; 2];
+                        let mut ok = items.len() == 2;
+                        for (i, v) in items.iter().enumerate() {
+                            if let toml::Value::Integer(n) = v {
+                                nums[i] = (*n).clamp(1, 4000) as i32;
+                            } else {
+                                ok = false;
+                            }
+                        }
+                        if ok {
+                            cfg.list_overlay_size = (nums[0], nums[1]);
+                        } else {
+                            warnings.push(
+                                "[settings] list_overlay_size: expected [width, height]".into(),
+                            );
+                        }
+                    }
                     ("mod_tap", _) => {} // removed feature; ignored so old configs still load
                     ("include", _) => warnings.push(
                         "[settings] include: put `include = [\"file.toml\"]` at the top level, \
@@ -588,7 +638,7 @@ fn table_layer(name: &str) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{layer_index, mo_action, mo_number, table_layer};
+    use super::{OverlayAlign, OverlayLayout, layer_index, mo_action, mo_number, table_layer};
 
     /// The bundled config is copied out on first run, so it must parse.
     #[test]
@@ -597,6 +647,61 @@ mod tests {
         if let Err(e) = super::load(&path) {
             panic!("{}: {e}", path.display());
         }
+    }
+
+    #[test]
+    fn overlay_layout_and_align_are_parsed() {
+        let text = "[settings]\n\
+                    overlay_layout = \"list\"\n\
+                    align = \"bottom-left\"\n";
+        let path = std::env::temp_dir().join("remapme-overlay-settings.toml");
+        std::fs::write(&path, text).unwrap();
+        let (cfg, warnings) = super::load_with(&path, &[]).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(cfg.overlay_layout, OverlayLayout::List);
+        assert_eq!(cfg.overlay_align, OverlayAlign::BottomLeft);
+    }
+
+    #[test]
+    fn overlay_align_accepts_an_exact_position() {
+        let text = "[settings]\noverlay_align = \"1000:100\"\n";
+        let path = std::env::temp_dir().join("remapme-overlay-exact.toml");
+        std::fs::write(&path, text).unwrap();
+        let (cfg, warnings) = super::load_with(&path, &[]).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(cfg.overlay_align, OverlayAlign::Exact(1000, 100));
+    }
+
+    #[test]
+    fn list_overlay_size_is_parsed() {
+        let text = "[settings]\nlist_overlay_size = [300, 200]\n";
+        let path = std::env::temp_dir().join("remapme-overlay-listsize.toml");
+        std::fs::write(&path, text).unwrap();
+        let (cfg, warnings) = super::load_with(&path, &[]).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(cfg.list_overlay_size, (300, 200));
+    }
+
+    #[test]
+    fn overlay_font_is_parsed() {
+        let text = "[settings]\noverlay_font = \"Bahnschrift\"\n";
+        let path = std::env::temp_dir().join("remapme-overlay-font.toml");
+        std::fs::write(&path, text).unwrap();
+        let (cfg, warnings) = super::load_with(&path, &[]).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(cfg.overlay_font, "Bahnschrift");
+
+        // Empty / whitespace falls back to the default family.
+        let text = "[settings]\noverlay_font = \"   \"\n";
+        let path = std::env::temp_dir().join("remapme-overlay-font.toml");
+        std::fs::write(&path, text).unwrap();
+        let (cfg, _) = super::load_with(&path, &[]).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(cfg.overlay_font, "Segoe UI");
     }
 
     #[test]

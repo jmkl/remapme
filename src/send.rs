@@ -83,6 +83,51 @@ pub fn key_vk(name: &str) -> Option<(u16, bool)> {
     Some((vk.0, ext))
 }
 
+/// Display name for a virtual key, e.g. `0x7C` -> "F13". Used by the list
+/// overlay; keys that are not in the config vocabulary fall back to hex.
+pub fn vk_name(vk: u16) -> String {
+    match vk {
+        0x70..=0x87 => return format!("F{}", vk - 0x70 + 1),
+        0x60..=0x69 => return format!("Numpad{}", vk - 0x60),
+        _ => {}
+    }
+    let name = match vk {
+        0x0D => "Enter",
+        0x09 => "Tab",
+        0x1B => "Esc",
+        0x20 => "Space",
+        0x08 => "Backspace",
+        0x2E => "Delete",
+        0x2D => "Insert",
+        0x24 => "Home",
+        0x23 => "End",
+        0x21 => "PgUp",
+        0x22 => "PgDn",
+        0x26 => "Up",
+        0x28 => "Down",
+        0x25 => "Left",
+        0x27 => "Right",
+        0x2C => "PrintScreen",
+        0x14 => "CapsLock",
+        0x11 => "Ctrl",
+        0x12 => "Alt",
+        0x10 => "Shift",
+        0x5B => "Win",
+        0xAF => "Volume Up",
+        0xAE => "Volume Down",
+        0xAD => "Volume Mute",
+        0xB3 => "Media Play/Pause",
+        0xB0 => "Media Next",
+        0xB1 => "Media Prev",
+        0xB2 => "Media Stop",
+        0xA6 => "Browser Back",
+        0xA7 => "Browser Forward",
+        0xA8 => "Browser Refresh",
+        _ => return format!("0x{vk:02X}"),
+    };
+    name.to_string()
+}
+
 fn kind_of(name: &str) -> Result<Kind, String> {
     let mut chars = name.chars();
     if let (Some(c), None) = (chars.next(), chars.next()) {

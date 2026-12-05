@@ -33,16 +33,18 @@ use serde_json::{Value, json};
 /// The typed actions this program understands.
 enum PsAction {
     Batchplay(String),
+    Script(String),
 }
 
 impl remapme::UserActions for PsAction {
     fn namespaces() -> &'static [&'static str] {
-        &["batchplay"]
+        &["batchplay","script"]
     }
 
     fn parse(namespace: &str, payload: &str) -> Option<Self> {
         match namespace {
             "batchplay" => Some(PsAction::Batchplay(payload.to_string())),
+            "script" => Some(PsAction::Script(payload.to_string())),
             _ => None,
         }
     }
@@ -51,14 +53,18 @@ impl remapme::UserActions for PsAction {
 fn main() {
     remapme::builder()
         .on_actions(|action| match action {
-            PsAction::Batchplay(payload) => handle(&payload),
+            PsAction::Batchplay(payload) => handle_batchplay(&payload),
+            PsAction::Script(script) => handle_script(&script),
         })
         .spawn();
 }
 
+fn handle_script(path:&str){
+
+}
 /// Runs on the action worker thread, so blocking here does not freeze the
 /// keyboard hook.
-fn handle(payload: &str) {
+fn handle_batchplay(payload: &str) {
     match build(payload) {
         Ok(message) => deliver(message),
         Err(e) => eprintln!("batchplay: {e}"),

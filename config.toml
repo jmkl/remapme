@@ -57,17 +57,24 @@
 # include = ["apps/photoshop.toml"]
 
 [settings]
-overlay = "hold"
+overlay = "hold"           # off | hold | flash | always
+overlay_layout = "macropad" # macropad (F13..F24 + Numpad1..9) | list (which-key style)
+overlay_align = "bottom-right" # bottom-left | bottom-right | "x:y"
+                               # exact form is physical pixels from the active monitor's
+                               # top-left, e.g. overlay_align = "1000:100"
+                               # (`align` works as an alias)
 overlay_acrylic = true     # false = plain semi-transparent window
 overlay_tint = "#16161a"   # acrylic tint colour (keep it dark, see notes)
 overlay_opacity = 150      # acrylic: tint strength 0..255 (lower = clearer glass)
                            # solid:   whole-window opacity 30..255
 overlay_hide_ms = 1200     # linger after release / flash duration
-overlay_width = 864       # overlay width in 96-dpi units; key columns widen/narrow to fit (240..4000)
-overlay_height = 200       # overlay height in 96-dpi units; rows grow/shrink to fit (120..2000)
-overlay_pos = "bottom-center"  # top-left top-center top-right center-left center center-right
-                           # bottom-left bottom-center bottom-right
-                           # or an exact screen coordinate: "1000:1200" (x:y, pixels)
+overlay_width = 864       # macropad width in 96-dpi units; key columns widen/narrow to fit (240..4000)
+overlay_height = 200       # macropad height in 96-dpi units; rows grow/shrink to fit (120..2000)
+                           # the list layout measures its own width/height instead
+overlay_font = "Segoe UI"  # GDI font family for the overlay text; any family
+                           # installed on the system works (Bahnschrift, Cascadia Code, ...)
+list_overlay_size = [0, 0] # list layout: fixed window size in 96-dpi units; [0, 0] = content-measured
+                           # (a positive pair pins the window and lets the card wrap to it)
 inherit_layers = true   # key unset in a layer falls through: app.M2 -> default.M2 -> app.base -> default.base
 inherit_default = true  # keys missing from an app profile fall back to [default]
 
