@@ -7,6 +7,22 @@
 #   F13 = { label = "Vol", action = "{Volume_Up}", repeat = true }  # fire on key repeat
 #   F13 = { label = "Hue", action = { key = "batchplay", value = "hue:-1" } }
 #
+# Keys: a binding's left-hand side is any key on a 100% keyboard.
+#   A..Z  0..9                    written literally (quote punctuation keys)
+#   F1..F24                       function keys
+#   Numpad0..9                    numeric keypad digits
+#   Numpad*, Numpad+, Numpad-, Numpad., Numpad/, NumpadEnter
+#   Enter Tab Esc Space Backspace Delete Insert Home End PgUp PgDn
+#   Up Down Left Right PrintScreen CapsLock NumLock ScrollLock Pause
+#   Ctrl LCtrl RCtrl Alt LAlt RAlt Shift LShift RShift Win LWin RWin Menu
+#   Media_Play_Pause Media_Next Media_Prev Media_Stop Volume_Up/Down/Mute
+#   Browser_Back/Forward/Refresh/Stop/Search/Favorites/Home
+#   Punctuation: ; = , - . / ` [ \ ] '   (or Semicolon, Equals, Comma,
+#                Minus, Period, Slash, Backtick, LBracket, Backslash,
+#                RBracket, Quote)
+# The macropad overlay still draws only F13..F24 and Numpad1..9; every other
+# key you bind shows up in overlay_layout = "list".
+#
 # Actions:
 #   {Volume_Up} ^+n #{PgUp} abc    send keys, AutoHotkey style:
 #                                  ^ Ctrl   ! Alt   + Shift   # Win

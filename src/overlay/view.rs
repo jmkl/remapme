@@ -146,7 +146,7 @@ fn rows(cfg: &Config, exe: Option<&str>, layers: u16) -> Vec<Row> {
 fn key_group(vk: u32) -> u8 {
     match vk {
         0x7C..=0x87 => 0, // F13..F24
-        0x61..=0x69 => 1, // Numpad1..9
+        0x60..=0x69 => 1, // Numpad0..9
         _ => 2,
     }
 }
@@ -239,6 +239,27 @@ mod tests {
         assert_eq!(m1.rows[1].label, "Base F14");
         assert_eq!(m1.layer, 1);
         assert_eq!(layer_title(m1.layer), "MOD1");
+    }
+
+    #[test]
+    fn list_shows_letters_and_digits_bound_in_config() {
+        let text = "[settings]\n\
+                    overlay_layout = \"list\"\n\
+                    [default]\n\
+                    A = \"Left|{Left}\"\n\
+                    Z = \"Right|{Right}\"\n\
+                    \"0\" = \"Zero|0\"\n\
+                    9 = \"Nine|9\"\n\
+                    \";\" = \"Semi|;\"\n";
+        let path = std::env::temp_dir().join("remapme-list-letters.toml");
+        std::fs::write(&path, text).unwrap();
+        let (cfg, warnings) = crate::config::load_with(&path, &[]).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        let v = build_view(&cfg, None, 0, 0);
+        assert_eq!(keys(&v), vec!["0", "9", "A", "Z", ";"]);
+        assert_eq!(v.rows[2].label, "Left");
     }
 
     #[test]

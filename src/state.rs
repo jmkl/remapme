@@ -67,6 +67,11 @@ pub static RT: Mutex<Option<Runtime>> = Mutex::new(None);
 pub static TX: OnceLock<mpsc::Sender<Job>> = OnceLock::new();
 pub static CFG_PATH: OnceLock<PathBuf> = OnceLock::new();
 pub static TRAY: AtomicIsize = AtomicIsize::new(0);
+/// True only while remapme has registered its own notification-area icon.
+/// Hosts that provide their own tray run remapme with `.tray(false)`, and a
+/// `Shell_NotifyIcon` call for an icon that was never added is a needless
+/// cross-process call that can stall or wedge the shell.
+pub static TRAY_ENABLED: AtomicBool = AtomicBool::new(false);
 pub static OVERLAY: AtomicIsize = AtomicIsize::new(0);
 pub static OVERLAY_FORCE: AtomicBool = AtomicBool::new(false);
 pub static TASKBAR_MSG: AtomicU32 = AtomicU32::new(0);
@@ -158,10 +163,10 @@ pub fn active_layer(layers: u16) -> u8 {
 pub fn msgbox(text: &str) {
     unsafe {
         MessageBoxW(
-            None,
+            tray_hwnd(),
             &HSTRING::from(text),
             w!("Macropad remapper"),
-            MB_OK | MB_ICONERROR,
+            MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST,
         );
     }
 }
@@ -170,10 +175,28 @@ pub fn msgbox(text: &str) {
 pub fn warnbox(text: &str) {
     unsafe {
         MessageBoxW(
+            tray_hwnd(),
+            &HSTRING::from(text),
+            w!("Macropad remapper"),
+            MB_OK | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST,
+        );
+    }
+}
+
+/// Shows a topmost, owner-less alert on a separate thread.
+///
+/// Never call a modal dialog from the window thread: it also hosts the
+/// low-level keyboard hook, and a dialog pumping messages there can re-enter
+/// the hook and the command handlers. Reload reports its warnings this way so
+/// the remapper keeps responding even while the box is up.
+pub fn alert(text: &str) {
+    let text = text.to_owned();
+    thread::spawn(move || unsafe {
+        MessageBoxW(
             None,
             &HSTRING::from(text),
             w!("Macropad remapper"),
-            MB_OK | MB_ICONWARNING,
+            MB_OK | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST,
         );
-    }
+    });
 }

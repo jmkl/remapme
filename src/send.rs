@@ -31,8 +31,40 @@ pub struct Step {
     pub kind: Kind,
 }
 
+/// A single literal character as a key: letters, digits and the punctuation
+/// keys of a US-layout 100% keyboard. `name` is already lower-cased.
+fn char_vk(name: &str) -> Option<(u16, bool)> {
+    let mut chars = name.chars();
+    let c = chars.next()?;
+    if chars.next().is_some() {
+        return None;
+    }
+    let vk = match c {
+        'a'..='z' => 0x41 + (c as u16 - 'a' as u16),
+        '0'..='9' => 0x30 + (c as u16 - '0' as u16),
+        ';' => VK_OEM_1.0,
+        '=' => VK_OEM_PLUS.0,
+        ',' => VK_OEM_COMMA.0,
+        '-' => VK_OEM_MINUS.0,
+        '.' => VK_OEM_PERIOD.0,
+        '/' => VK_OEM_2.0,
+        '`' => VK_OEM_3.0,
+        '[' => VK_OEM_4.0,
+        '\\' => VK_OEM_5.0,
+        ']' => VK_OEM_6.0,
+        '\'' => VK_OEM_7.0,
+        _ => return None,
+    };
+    Some((vk, false))
+}
+
 /// Name -> (virtual key, extended). Used for `{Name}` and for config key names.
+///
+/// Covers the whole 100% keyboard: A-Z, 0-9, the OEM punctuation keys (written
+/// literally or by name), F1-F24, the navigation cluster, the numeric keypad
+/// (including its operators) and the usual media/browser keys.
 pub fn key_vk(name: &str) -> Option<(u16, bool)> {
+    let name = name.trim();
     let n = name.to_ascii_lowercase();
 
     if let Some(num) = n.strip_prefix('f').and_then(|x| x.parse::<u16>().ok()) {
@@ -45,12 +77,16 @@ pub fn key_vk(name: &str) -> Option<(u16, bool)> {
             return Some((0x60 + num, false));
         }
     }
+    // A, z, 7, ";", "," ... — a literal character is its own key name.
+    if let Some(vk) = char_vk(&n) {
+        return Some(vk);
+    }
 
     let (vk, ext) = match n.as_str() {
         "enter" | "return" => (VK_RETURN, false),
         "tab" => (VK_TAB, false),
         "esc" | "escape" => (VK_ESCAPE, false),
-        "space" => (VK_SPACE, false),
+        "space" | "spacebar" => (VK_SPACE, false),
         "backspace" | "bs" => (VK_BACK, false),
         "delete" | "del" => (VK_DELETE, true),
         "insert" | "ins" => (VK_INSERT, true),
@@ -62,12 +98,45 @@ pub fn key_vk(name: &str) -> Option<(u16, bool)> {
         "down" => (VK_DOWN, true),
         "left" => (VK_LEFT, true),
         "right" => (VK_RIGHT, true),
-        "printscreen" | "prtsc" => (VK_SNAPSHOT, true),
+        "printscreen" | "prtsc" | "print" => (VK_SNAPSHOT, true),
         "capslock" => (VK_CAPITAL, false),
+        "numlock" => (VK_NUMLOCK, true),
+        "scrolllock" | "scroll" => (VK_SCROLL, false),
+        "pause" | "break" => (VK_PAUSE, false),
+        "help" => (VK_HELP, false),
+        "sleep" => (VK_SLEEP, false),
         "ctrl" | "control" => (VK_CONTROL, false),
+        "lctrl" | "lcontrol" => (VK_LCONTROL, false),
+        "rctrl" | "rcontrol" => (VK_RCONTROL, true),
         "alt" => (VK_MENU, false),
+        "lalt" => (VK_LMENU, false),
+        "ralt" => (VK_RMENU, true),
         "shift" => (VK_SHIFT, false),
+        "lshift" => (VK_LSHIFT, false),
+        "rshift" => (VK_RSHIFT, true),
         "win" | "lwin" => (VK_LWIN, true),
+        "rwin" => (VK_RWIN, true),
+        "apps" | "menu" | "contextmenu" => (VK_APPS, true),
+        // Punctuation by name (the literal characters above also work).
+        "semicolon" => (VK_OEM_1, false),
+        "equals" | "equal" => (VK_OEM_PLUS, false),
+        "comma" => (VK_OEM_COMMA, false),
+        "minus" | "dash" => (VK_OEM_MINUS, false),
+        "period" | "dot" => (VK_OEM_PERIOD, false),
+        "slash" | "forwardslash" => (VK_OEM_2, false),
+        "backtick" | "grave" | "tilde" => (VK_OEM_3, false),
+        "lbracket" | "leftbracket" => (VK_OEM_4, false),
+        "backslash" => (VK_OEM_5, false),
+        "rbracket" | "rightbracket" => (VK_OEM_6, false),
+        "quote" | "apostrophe" => (VK_OEM_7, false),
+        "oem102" | "anglebracket" => (VK_OEM_102, false),
+        // Numeric keypad operators.
+        "numpadmul" | "numpadmultiply" | "numpad*" => (VK_MULTIPLY, false),
+        "numpadadd" | "numpadplus" | "numpad+" => (VK_ADD, false),
+        "numpadsub" | "numpadminus" | "numpad-" => (VK_SUBTRACT, false),
+        "numpaddot" | "numpaddecimal" | "numpad." => (VK_DECIMAL, false),
+        "numpaddiv" | "numpaddivide" | "numpad/" => (VK_DIVIDE, true),
+        "numpadenter" => (VK_RETURN, true),
         "volume_up" => (VK_VOLUME_UP, false),
         "volume_down" => (VK_VOLUME_DOWN, false),
         "volume_mute" => (VK_VOLUME_MUTE, false),
@@ -75,20 +144,30 @@ pub fn key_vk(name: &str) -> Option<(u16, bool)> {
         "media_next" => (VK_MEDIA_NEXT_TRACK, false),
         "media_prev" => (VK_MEDIA_PREV_TRACK, false),
         "media_stop" => (VK_MEDIA_STOP, false),
+        "launch_mail" => (VK_LAUNCH_MAIL, false),
+        "launch_media" => (VK_LAUNCH_MEDIA_SELECT, false),
+        "launch_app1" => (VK_LAUNCH_APP1, false),
+        "launch_app2" => (VK_LAUNCH_APP2, false),
         "browser_back" => (VK_BROWSER_BACK, false),
         "browser_forward" => (VK_BROWSER_FORWARD, false),
         "browser_refresh" => (VK_BROWSER_REFRESH, false),
+        "browser_stop" => (VK_BROWSER_STOP, false),
+        "browser_search" => (VK_BROWSER_SEARCH, false),
+        "browser_favorites" => (VK_BROWSER_FAVORITES, false),
+        "browser_home" => (VK_BROWSER_HOME, false),
         _ => return None,
     };
     Some((vk.0, ext))
 }
 
-/// Display name for a virtual key, e.g. `0x7C` -> "F13". Used by the list
-/// overlay; keys that are not in the config vocabulary fall back to hex.
+/// Display name for a virtual key, e.g. `0x7C` -> "F13", `0x41` -> "A". Used by
+/// the list overlay; keys that are not in the config vocabulary fall back to hex.
 pub fn vk_name(vk: u16) -> String {
     match vk {
         0x70..=0x87 => return format!("F{}", vk - 0x70 + 1),
         0x60..=0x69 => return format!("Numpad{}", vk - 0x60),
+        0x41..=0x5A => return char::from(vk as u8).to_string(),
+        0x30..=0x39 => return char::from(vk as u8).to_string(),
         _ => {}
     }
     let name = match vk {
@@ -109,10 +188,42 @@ pub fn vk_name(vk: u16) -> String {
         0x27 => "Right",
         0x2C => "PrintScreen",
         0x14 => "CapsLock",
+        0x90 => "NumLock",
+        0x91 => "ScrollLock",
+        0x13 => "Pause",
+        0x2F => "Help",
+        0x5F => "Sleep",
         0x11 => "Ctrl",
+        0xA2 => "LCtrl",
+        0xA3 => "RCtrl",
         0x12 => "Alt",
+        0xA4 => "LAlt",
+        0xA5 => "RAlt",
         0x10 => "Shift",
+        0xA0 => "LShift",
+        0xA1 => "RShift",
         0x5B => "Win",
+        0x5C => "RWin",
+        0x5D => "Menu",
+        // OEM punctuation, using the character itself as the key name.
+        0xBA => ";",
+        0xBB => "=",
+        0xBC => ",",
+        0xBD => "-",
+        0xBE => ".",
+        0xBF => "/",
+        0xC0 => "`",
+        0xDB => "[",
+        0xDC => "\\",
+        0xDD => "]",
+        0xDE => "'",
+        0xE2 => "OEM102",
+        // Numeric keypad operators.
+        0x6A => "Numpad*",
+        0x6B => "Numpad+",
+        0x6D => "Numpad-",
+        0x6E => "Numpad.",
+        0x6F => "Numpad/",
         0xAF => "Volume Up",
         0xAE => "Volume Down",
         0xAD => "Volume Mute",
@@ -120,9 +231,17 @@ pub fn vk_name(vk: u16) -> String {
         0xB0 => "Media Next",
         0xB1 => "Media Prev",
         0xB2 => "Media Stop",
+        0xB4 => "Launch Mail",
+        0xB5 => "Launch Media",
+        0xB6 => "Launch App1",
+        0xB7 => "Launch App2",
         0xA6 => "Browser Back",
         0xA7 => "Browser Forward",
         0xA8 => "Browser Refresh",
+        0xA9 => "Browser Stop",
+        0xAA => "Browser Search",
+        0xAB => "Browser Favorites",
+        0xAC => "Browser Home",
         _ => return format!("0x{vk:02X}"),
     };
     name.to_string()
@@ -375,5 +494,79 @@ pub fn run(cmd: &str) {
             PCWSTR::null(),
             SW_SHOWNORMAL,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{key_vk, vk_name};
+
+    fn vk(name: &str) -> Option<u16> {
+        key_vk(name).map(|(vk, _)| vk)
+    }
+
+    #[test]
+    fn letters_digits_and_punctuation_are_keys() {
+        assert_eq!(vk("a"), Some(0x41));
+        assert_eq!(vk("A"), Some(0x41));
+        assert_eq!(vk("z"), Some(0x5A));
+        assert_eq!(vk("0"), Some(0x30));
+        assert_eq!(vk("9"), Some(0x39));
+
+        // Literal punctuation and its spelled-out alias map to the same VK.
+        for (ch, name) in [
+            (";", "semicolon"),
+            ("=", "equals"),
+            (",", "comma"),
+            ("-", "minus"),
+            (".", "period"),
+            ("/", "slash"),
+            ("`", "backtick"),
+            ("[", "lbracket"),
+            ("\\", "backslash"),
+            ("]", "rbracket"),
+            ("'", "quote"),
+        ] {
+            assert_eq!(vk(ch), vk(name), "{ch} vs {name}");
+        }
+    }
+
+    #[test]
+    fn function_and_numpad_keys_still_work() {
+        assert_eq!(vk("F13"), Some(0x7C));
+        assert_eq!(vk("f24"), Some(0x87));
+        assert_eq!(vk("F25"), None);
+        assert_eq!(vk("numpad0"), Some(0x60));
+        assert_eq!(vk("Numpad9"), Some(0x69));
+        assert_eq!(vk("numpadadd"), Some(0x6B));
+        assert_eq!(vk("numpadenter"), Some(0x0D));
+    }
+
+    #[test]
+    fn common_layout_keys_are_supported() {
+        assert_eq!(vk("numlock"), Some(0x90));
+        assert_eq!(vk("scrolllock"), Some(0x91));
+        assert_eq!(vk("pause"), Some(0x13));
+        assert_eq!(vk("menu"), Some(0x5D));
+        assert_eq!(vk("lshift"), Some(0xA0));
+        assert_eq!(vk("rctrl"), Some(0xA3));
+        assert_eq!(vk("browser_home"), Some(0xAC));
+        assert_eq!(vk("launch_mail"), Some(0xB4));
+        assert_eq!(vk("notakey"), None);
+    }
+
+    #[test]
+    fn vk_names_round_trip_to_key_names() {
+        for vk in [
+            0x41u16, 0x5A, 0x30, 0x39, 0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF, 0xC0, 0xDB, 0xDC, 0xDD,
+            0xDE, 0x60, 0x69, 0x6A, 0x6B, 0x6D, 0x6E, 0x6F, 0x70, 0x87, 0x90, 0x91, 0x5D,
+        ] {
+            let name = vk_name(vk);
+            assert_eq!(
+                key_vk(&name).map(|(v, _)| v),
+                Some(vk),
+                "{vk:#04X} -> {name}"
+            );
+        }
     }
 }

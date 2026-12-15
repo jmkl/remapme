@@ -81,19 +81,17 @@ fn hold_layer(rt: &mut state::Runtime, vk: u32, n: u8) {
 
 /// Returns true if the key event must be swallowed.
 fn handle(vk: u32, down: bool) -> bool {
-    let Ok(mut guard) = RT.lock() else {
-        return false;
-    };
-    let Some(rt) = guard.as_mut() else {
-        return false;
-    };
-    if rt.paused {
-        return false;
-    }
-    let cfg = rt.cfg.clone();
-
     // ---- key up
     if !down {
+        let Ok(mut guard) = RT.lock() else {
+            return false;
+        };
+        let Some(rt) = guard.as_mut() else {
+            return false;
+        };
+        if rt.paused {
+            return false;
+        }
         if !rt.held.remove(&vk) {
             return false; // we never swallowed the down, let the up through
         }
@@ -106,18 +104,34 @@ fn handle(vk: u32, down: bool) -> bool {
     }
 
     // ---- key down
-    let repeat = rt.held.contains(&vk);
-
-    // MO key from [settings] (mod1 = "F24", m5 = "F20", ...): always global
-    if let Some(n) = cfg.mo_keys.get(&vk).copied() {
-        if !repeat {
-            hold_layer(rt, vk, n);
-            post_overlay(0);
+    // Take only what we need from the runtime, then resolve the foreground
+    // process *outside* the lock: opening/querying a process can be slow, and
+    // the host's UI thread takes this same lock for pause toggles. Holding it
+    // across `OpenProcess` can stall the host (and its tray menu).
+    let (cfg, layers, repeat) = {
+        let Ok(mut guard) = RT.lock() else {
+            return false;
+        };
+        let Some(rt) = guard.as_mut() else {
+            return false;
+        };
+        if rt.paused {
+            return false;
         }
-        return true;
-    }
+        let cfg = rt.cfg.clone();
+        let repeat = rt.held.contains(&vk);
 
-    let layers = effective(rt);
+        // MO key from [settings] (mod1 = "F24", m5 = "F20", ...): always global
+        if let Some(n) = cfg.mo_keys.get(&vk).copied() {
+            if !repeat {
+                hold_layer(rt, vk, n);
+                post_overlay(0);
+            }
+            return true;
+        }
+        (cfg, effective(rt), repeat)
+    };
+
     let exe = foreground_exe();
     let Some(b) = cfg.lookup(exe.as_deref(), layers, vk) else {
         return false; // not bound here: pass the key through untouched
@@ -126,13 +140,31 @@ fn handle(vk: u32, down: bool) -> bool {
     // MO key bound in this layer (M3 = "call:mo5"): hold layer 5, send nothing
     if let Action::Mo(n) = &b.action {
         if !repeat {
-            hold_layer(rt, vk, *n);
+            if let Ok(mut guard) = RT.lock() {
+                if let Some(rt) = guard.as_mut() {
+                    if rt.paused {
+                        return false;
+                    }
+                    hold_layer(rt, vk, *n);
+                }
+            }
             post_overlay(0);
         }
         return true;
     }
 
-    rt.held.insert(vk);
+    {
+        let Ok(mut guard) = RT.lock() else {
+            return false;
+        };
+        let Some(rt) = guard.as_mut() else {
+            return false;
+        };
+        if rt.paused {
+            return false;
+        }
+        rt.held.insert(vk);
+    }
     if repeat && !b.repeat {
         return true;
     }

@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicUsize, Ordering},
         mpsc,
     },
     thread,
@@ -47,6 +47,33 @@ pub const ID_PAUSE: usize = 1003;
 pub const ID_EXIT: usize = 1004;
 pub const ID_OVERLAY: usize = 1005;
 
+/// True while `TrackPopupMenu` is running. Command handlers must not run while
+/// the menu's modal loop is active: reload can show a dialog, and a dialog
+/// inside that loop leaves the tray menu stuck.
+static MENU_OPEN: AtomicBool = AtomicBool::new(false);
+/// A command that arrived while the menu was open; run after it closes.
+static PENDING_CMD: AtomicUsize = AtomicUsize::new(0);
+/// Serialises `Shell_NotifyIcon`: both the worker and the window thread tip.
+static TRAY_LOCK: Mutex<()> = Mutex::new(());
+/// Guards against a second reload starting while one is showing its warnings.
+static RELOADING: AtomicBool = AtomicBool::new(false);
+
+/// Clears [`RELOADING`] when the reload finishes, including on early returns.
+struct ReloadGuard;
+impl Drop for ReloadGuard {
+    fn drop(&mut self) {
+        RELOADING.store(false, Ordering::Release);
+    }
+}
+
+/// Clears [`MENU_OPEN`] when `show_menu` leaves, even on an early return.
+struct MenuGuard;
+impl Drop for MenuGuard {
+    fn drop(&mut self) {
+        MENU_OPEN.store(false, Ordering::Release);
+    }
+}
+
 fn base_nid(hwnd: HWND) -> NOTIFYICONDATAW {
     NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -64,6 +91,23 @@ fn fill_tip(dst: &mut [u16; 128], s: &str) {
 }
 
 pub fn tray_tip(text: &str) {
+    // Hosts that own the tray (remapme started with `.tray(false)`) never added
+    // this icon. Skipping avoids a pointless Shell_NotifyIcon round-trip, which
+    // can stall the calling thread — and on the window thread that is also the
+    // keyboard-hook thread.
+    if !TRAY_ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
+    // Touching the icon while its popup menu is open can wedge the shell's
+    // menu. The tip is cosmetic, so skip it until the menu closes.
+    if MENU_OPEN.load(Ordering::Relaxed) {
+        return;
+    }
+    // Never wait for the worker's tip: a slow shell call must not block the
+    // window thread (that would freeze the tray menu).
+    let Ok(_guard) = TRAY_LOCK.try_lock() else {
+        return;
+    };
     let Some(hwnd) = tray_hwnd() else { return };
     let mut nid = base_nid(hwnd);
     nid.uFlags = NIF_TIP;
@@ -74,27 +118,40 @@ pub fn tray_tip(text: &str) {
 }
 
 pub unsafe fn add_tray(hwnd: HWND) {
+    let _guard = TRAY_LOCK.lock();
     let mut nid = base_nid(hwnd);
     nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     nid.uCallbackMessage = WM_TRAY;
     nid.hIcon = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
     fill_tip(&mut nid.szTip, "Macropad remapper");
-    let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+    let added = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
+    TRAY_ENABLED.store(added, Ordering::Relaxed);
 }
 
 pub unsafe fn remove_tray(hwnd: HWND) {
+    let _guard = TRAY_LOCK.lock();
     let nid = base_nid(hwnd);
     let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+    TRAY_ENABLED.store(false, Ordering::Relaxed);
 }
 
 pub fn reload() {
+    // Coalesce overlapping requests: a reload can be posted again while this
+    // one is still reading the file, and the newest request would be redundant.
+    if RELOADING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let _guard = ReloadGuard;
     let Some(path) = CFG_PATH.get() else { return };
     match config::load_with(path, &crate::user::names()) {
         Ok((c, warnings)) => {
             if let Ok(mut g) = RT.lock() {
                 if let Some(rt) = g.as_mut() {
                     rt.cfg = Arc::new(c);
-                    rt.held.clear();
+                    // Do NOT clear `held`: these keys were swallowed on key-down,
+                    // so their key-up still has to be swallowed, and keeping them
+                    // stops auto-repeat from treating a still-held key as a fresh
+                    // press (which would reload the config in a tight loop).
                     rt.mo.clear();
                     rt.layers = 0;
                     rt.latch = 0;
@@ -104,14 +161,14 @@ pub fn reload() {
                 tray_tip("Config reloaded");
             } else {
                 tray_tip(&format!("Config reloaded ({} warnings)", warnings.len()));
-                warnbox(&format!(
+                alert(&format!(
                     "Some settings or bindings were ignored:\n\n{}",
                     warnings.join("\n")
                 ));
             }
             post_overlay(0);
         }
-        Err(e) => msgbox(&e),
+        Err(e) => alert(&e),
     }
 }
 
@@ -139,36 +196,66 @@ pub fn toggle_pause() -> bool {
 }
 
 pub unsafe fn show_menu(hwnd: HWND) {
-    let paused = RT
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(|r| r.paused))
-        .unwrap_or(false);
-    let forced = OVERLAY_FORCE.load(Ordering::Relaxed);
-    let Ok(menu) = CreatePopupMenu() else { return };
-    let _ = AppendMenuW(menu, MF_STRING, ID_RELOAD, w!("Reload config"));
-    let _ = AppendMenuW(menu, MF_STRING, ID_OPEN, w!("Open config"));
-    let f = if forced {
-        MF_STRING | MF_CHECKED
-    } else {
-        MF_STRING
-    };
-    let _ = AppendMenuW(menu, f, ID_OVERLAY, w!("Always show overlay"));
-    let f = if paused {
-        MF_STRING | MF_CHECKED
-    } else {
-        MF_STRING
-    };
-    let _ = AppendMenuW(menu, f, ID_PAUSE, w!("Pause"));
-    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-    let _ = AppendMenuW(menu, MF_STRING, ID_EXIT, w!("Exit"));
+    // Never open a second popup from inside the first menu's modal loop.
+    if MENU_OPEN.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let cmd;
+    {
+        let _guard = MenuGuard;
+        let paused = RT
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|r| r.paused))
+            .unwrap_or(false);
+        let forced = OVERLAY_FORCE.load(Ordering::Relaxed);
+        let Ok(menu) = CreatePopupMenu() else { return };
+        let _ = AppendMenuW(menu, MF_STRING, ID_RELOAD, w!("Reload config"));
+        let _ = AppendMenuW(menu, MF_STRING, ID_OPEN, w!("Open config"));
+        let f = if forced {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        };
+        let _ = AppendMenuW(menu, f, ID_OVERLAY, w!("Always show overlay"));
+        let f = if paused {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        };
+        let _ = AppendMenuW(menu, f, ID_PAUSE, w!("Pause"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(menu, MF_STRING, ID_EXIT, w!("Exit"));
 
-    let mut pt = POINT::default();
-    let _ = GetCursorPos(&mut pt);
-    let _ = SetForegroundWindow(hwnd); // required or the menu never closes on outside click
-    let _ = TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, Some(0), hwnd, None);
-    let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-    let _ = DestroyMenu(menu);
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd); // required or the menu never closes on outside click
+        // Return the selected id instead of letting TrackPopupMenu send WM_COMMAND
+        // while its modal loop is still running. A command handler that reloads the
+        // config can show a dialog or block; doing that inside the menu loop leaves
+        // the tray menu stuck. Post the command after the menu has closed.
+        cmd = TrackPopupMenu(
+            menu,
+            TPM_RIGHTBUTTON | TPM_RETURNCMD,
+            pt.x,
+            pt.y,
+            Some(0),
+            hwnd,
+            None,
+        )
+        .0 as usize;
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+    }
+    // The menu loop is gone; a command that arrived while it was open (for
+    // example a reload key pressed while the menu was up) can run now.
+    let pending = PENDING_CMD.swap(0, Ordering::AcqRel);
+    if pending != 0 {
+        let _ = PostMessageW(Some(hwnd), WM_COMMAND, WPARAM(pending), LPARAM(0));
+    }
+    if cmd != 0 {
+        let _ = PostMessageW(Some(hwnd), WM_COMMAND, WPARAM(cmd), LPARAM(0));
+    }
 }
 
 pub fn open_config() {
@@ -206,7 +293,13 @@ pub unsafe extern "system" fn wndproc(
             LRESULT(0)
         }
         WM_COMMAND => {
-            match wparam.0 & 0xFFFF {
+            let id = wparam.0 & 0xFFFF;
+            if MENU_OPEN.load(Ordering::Relaxed) {
+                // Run it once TrackPopupMenu's modal loop has unwound.
+                PENDING_CMD.store(id, Ordering::Release);
+                return LRESULT(0);
+            }
+            match id {
                 ID_RELOAD => reload(),
                 ID_OPEN => open_config(),
                 ID_PAUSE => {
