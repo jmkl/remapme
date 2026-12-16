@@ -1,12 +1,107 @@
-//! TOML config -> profiles -> layers -> bindings.
+//! Config document -> profiles -> layers -> bindings.
+//!
+//! Format-agnostic core: hosts evaluate their config file however they
+//! like (QuickRestore embeds ntek and converts its result; see
+//! `Builder::config_loader`) and hand remapme the resulting [`Value`]
+//! document, which is walked here. No config-language dependency lives
+//! in this crate.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
+    fmt,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
 use crate::send::{self, Step};
+use crate::user::Validator;
+
+/// A JSON-shaped config document value. Hosts produce these from whatever
+/// config engine they embed; remapme only walks the shape.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(String),
+    Vec(Vec<Value>),
+    Object(BTreeMap<String, Value>),
+}
+
+impl Value {
+    pub fn type_of(&self) -> &'static str {
+        match self {
+            Value::Null => "null",
+            Value::Bool(_) => "bool",
+            Value::Int(_) => "int",
+            Value::Float(_) => "float",
+            Value::Str(_) => "str",
+            Value::Vec(_) => "array",
+            Value::Object(_) => "object",
+        }
+    }
+
+    /// Build an object value from key/value pairs.
+    pub fn object(pairs: impl IntoIterator<Item = (String, Value)>) -> Value {
+        Value::Object(pairs.into_iter().collect())
+    }
+}
+
+impl fmt::Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Value::Null => f.write_str("null"),
+            Value::Bool(b) => write!(f, "{b}"),
+            Value::Int(n) => write!(f, "{n}"),
+            Value::Float(x) => {
+                if x.is_finite() && x.fract() == 0.0 {
+                    write!(f, "{x:.1}")
+                } else {
+                    write!(f, "{x}")
+                }
+            }
+            Value::Str(s) => write!(f, "{s:?}"),
+            Value::Vec(items) => {
+                f.write_str("[")?;
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{item}")?;
+                }
+                f.write_str("]")
+            }
+            Value::Object(fields) => {
+                f.write_str("{")?;
+                for (i, (k, v)) in fields.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{k:?}: {v}")?;
+                }
+                f.write_str("}")
+            }
+        }
+    }
+}
+
+/// Field marking a constructor-call result: `batchplay({...})` in a config
+/// script evaluates to `{ __remapme_action: "batchplay", payload: {...} }`.
+/// Host loaders that register namespace constructors emit this shape.
+pub(crate) const ACTION_MARKER: &str = "__remapme_action";
+
+/// Integer value of a config number: accepts `int` and integral `float`
+/// (scripts naturally write `14.0`-style literals).
+fn as_i64(v: &Value) -> Option<i64> {
+    match v {
+        Value::Int(n) => Some(*n),
+        Value::Float(x) if x.is_finite() && x.fract() == 0.0 && *x >= i64::MIN as f64 && *x < -(i64::MIN as f64) => {
+            Some(*x as i64)
+        }
+        _ => None,
+    }
+}
 
 pub const BASE: usize = 0;
 /// Layers are numbered 0..=15: 0 is base, 1..=15 are `M1`..`M15`.
@@ -26,12 +121,15 @@ pub enum Action {
     Send(Vec<Step>),
     Sound(PathBuf),
     Run(String),
-    /// A namespace the host registered with `Builder::on_action`, plus the
-    /// text after its `:` (e.g. `batchplay:hue:-1` -> name "batchplay",
-    /// payload "hue:-1"). Only registered namespaces reach this variant.
+    /// A namespace the host registered with `Builder::on_action`, called as
+    /// a constructor in the config script (e.g. `batchplay({ channel: "hue",
+    /// delta: -1 })` -> name "batchplay", payload that object as a typed
+    /// JSON value). Only registered namespaces reach this variant, and for
+    /// `on_actions` enums the payload has already passed `UserActions::parse`
+    /// once at load time.
     UserEvent {
         name: String,
-        payload: String,
+        payload: Value,
     },
     /// MO(n): layer n is active while the key is held (QMK's momentary layer)
     Mo(u8),
@@ -179,26 +277,30 @@ impl Config {
     }
 }
 
-/// Reads `path` and everything it pulls in with `include = ["..."]`, then
-/// converts the merged document. Included files are merged table by table, so
-/// an `["app.exe".M1]` in an included file and an `["app.exe"]` in this one end
-/// up in the same profile; the file doing the including wins on clashes.
-#[cfg(test)]
-pub fn load(path: &Path) -> Result<Config, String> {
-    load_with(path, &[]).map(|(cfg, _)| cfg)
-}
-
-/// Like `load`, but also recognises the user-action namespaces in
-/// `user_actions` (see `Builder::on_action`). A binding whose prefix matches
-/// one of these becomes [`Action::UserEvent`]; every other prefix still falls
-/// through to the send-string parser.
+/// Converts an already-evaluated config document into a [`Config`].
+/// Hosts produce the document with whatever config engine they embed
+/// (QuickRestore evaluates `config.ntek` with ntek and converts the
+/// result to [`Value`]); remapme itself is format-agnostic.
 ///
-/// Fatal problems (unreadable file, invalid TOML, include loop) are returned as
-/// `Err`. Per-entry problems (unknown key, bad action, invalid setting) are
+/// User-action namespaces in `user_actions` (see `Builder::on_action`)
+/// become [`Action::UserEvent`] and their payloads are checked against
+/// `validators` (the `on_actions` enums' `parse`) right here, so a bad
+/// payload is a load-time warning, not a silent no-op when the key fires.
+/// Plain string actions still fall through to the send-string parser —
+/// except the retired `<namespace>:<payload>` form, which is reported
+/// with a migration hint instead of being typed out.
+///
+/// `dir` is the config file's directory, for resolving `sound:` paths.
+///
+/// Fatal problems (document is not an object) are returned as `Err`.
+/// Per-entry problems (unknown key, bad action, invalid setting) are
 /// returned in the second tuple element; the rest of the config still loads.
-pub fn load_with(path: &Path, user_actions: &[String]) -> Result<(Config, Vec<String>), String> {
-    let doc = read_document(path, &mut Vec::new())?;
-    let dir = path.parent().unwrap_or(Path::new("."));
+pub fn from_document(
+    doc: &Value,
+    dir: &Path,
+    user_actions: &[String],
+    validators: &[(String, Validator)],
+) -> Result<(Config, Vec<String>), String> {
 
     let mut warnings: Vec<String> = Vec::new();
     let mut cfg = Config {
@@ -219,8 +321,14 @@ pub fn load_with(path: &Path, user_actions: &[String]) -> Result<(Config, Vec<St
         profiles: HashMap::new(),
     };
 
-    for (name, val) in &doc {
-        let Some(table) = val.as_table() else {
+    let Value::Object(doc) = doc else {
+        return Err(format!(
+            "config document must be an object, got {}",
+            doc.type_of()
+        ));
+    };
+    for (name, val) in doc {
+        let Value::Object(table) = val else {
             warnings.push(format!("`{name}` must be a table"));
             continue;
         };
@@ -229,8 +337,8 @@ pub fn load_with(path: &Path, user_actions: &[String]) -> Result<(Config, Vec<St
             for (k, v) in table {
                 // mod1 = "F24", m5 = "F20", ... -> that key is MO(n) while held
                 if let Some(n) = table_layer(k) {
-                    match v.as_str() {
-                        Some(s) => match send::key_vk(s) {
+                    match v {
+                        Value::Str(s) => match send::key_vk(s) {
                             Some((vk, _)) if n > 0 => {
                                 cfg.mo_keys.insert(vk as u32, n);
                             }
@@ -239,12 +347,12 @@ pub fn load_with(path: &Path, user_actions: &[String]) -> Result<(Config, Vec<St
                             )),
                             None => warnings.push(format!("[settings] {k}: unknown key `{s}`")),
                         },
-                        None => warnings.push(format!("[settings] {k}: expected a key name")),
+                        _ => warnings.push(format!("[settings] {k}: expected a key name")),
                     }
                     continue;
                 }
                 match (k.as_str(), v) {
-                    ("overlay", toml::Value::String(s)) => {
+                    ("overlay", Value::Str(s)) => {
                         cfg.overlay = match s.to_ascii_lowercase().as_str() {
                             "off" => OverlayMode::Off,
                             "hold" => OverlayMode::Hold,
@@ -256,7 +364,7 @@ pub fn load_with(path: &Path, user_actions: &[String]) -> Result<(Config, Vec<St
                             }
                         }
                     }
-                    ("overlay_layout" | "layout", toml::Value::String(s)) => {
+                    ("overlay_layout" | "layout", Value::Str(s)) => {
                         match parse_layout(s) {
                             Some(l) => cfg.overlay_layout = l,
                             None => warnings.push(format!(
@@ -264,27 +372,29 @@ pub fn load_with(path: &Path, user_actions: &[String]) -> Result<(Config, Vec<St
                             )),
                         }
                     }
-                    ("overlay_align" | "align", toml::Value::String(s)) => match parse_align(s) {
+                    ("overlay_align" | "align", Value::Str(s)) => match parse_align(s) {
                         Some(a) => cfg.overlay_align = a,
                         None => warnings.push(format!(
                             "[settings] overlay_align: expected bottom-left, bottom-right \
                              or \"x:y\", got `{s}`"
                         )),
                     },
-                    ("overlay_opacity", toml::Value::Integer(n)) => {
-                        cfg.overlay_opacity = (*n).clamp(30, 255) as u8
-                    }
-                    ("overlay_acrylic", toml::Value::Boolean(b)) => cfg.overlay_acrylic = *b,
-                    ("overlay_tint", toml::Value::String(t)) => match parse_hex(t) {
+                    ("overlay_opacity", v) => match as_i64(v) {
+                        Some(n) => cfg.overlay_opacity = n.clamp(30, 255) as u8,
+                        None => warnings.push("[settings] unknown or invalid option `overlay_opacity`".into()),
+                    },
+                    ("overlay_acrylic", Value::Bool(b)) => cfg.overlay_acrylic = *b,
+                    ("overlay_tint", Value::Str(t)) => match parse_hex(t) {
                         Some(c) => cfg.overlay_tint = c,
                         None => warnings.push(format!(
                             "[settings] overlay_tint: expected \"#rrggbb\", got `{t}`"
                         )),
                     },
-                    ("overlay_hide_ms", toml::Value::Integer(n)) => {
-                        cfg.overlay_hide_ms = (*n).clamp(0, 60_000) as u32
-                    }
-                    ("overlay_font", toml::Value::String(s)) => {
+                    ("overlay_hide_ms", v) => match as_i64(v) {
+                        Some(n) => cfg.overlay_hide_ms = n.clamp(0, 60_000) as u32,
+                        None => warnings.push("[settings] unknown or invalid option `overlay_hide_ms`".into()),
+                    },
+                    ("overlay_font", Value::Str(s)) => {
                         let f = s.trim().to_string();
                         cfg.overlay_font = if f.is_empty() {
                             "Segoe UI".to_string()
@@ -292,18 +402,20 @@ pub fn load_with(path: &Path, user_actions: &[String]) -> Result<(Config, Vec<St
                             f
                         };
                     }
-                    ("overlay_width", toml::Value::Integer(n)) => {
-                        cfg.overlay_width = (*n).clamp(240, 4000) as i32
-                    }
-                    ("overlay_height", toml::Value::Integer(n)) => {
-                        cfg.overlay_height = (*n).clamp(120, 2000) as i32
-                    }
-                    ("list_overlay_size", toml::Value::Array(items)) => {
+                    ("overlay_width", v) => match as_i64(v) {
+                        Some(n) => cfg.overlay_width = n.clamp(240, 4000) as i32,
+                        None => warnings.push("[settings] unknown or invalid option `overlay_width`".into()),
+                    },
+                    ("overlay_height", v) => match as_i64(v) {
+                        Some(n) => cfg.overlay_height = n.clamp(120, 2000) as i32,
+                        None => warnings.push("[settings] unknown or invalid option `overlay_height`".into()),
+                    },
+                    ("list_overlay_size", Value::Vec(items)) => {
                         let mut nums = [0i32; 2];
                         let mut ok = items.len() == 2;
                         for (i, v) in items.iter().enumerate() {
-                            if let toml::Value::Integer(n) = v {
-                                nums[i] = (*n).clamp(1, 4000) as i32;
+                            if let Some(n) = as_i64(v) {
+                                nums[i] = n.clamp(1, 4000) as i32;
                             } else {
                                 ok = false;
                             }
@@ -318,12 +430,12 @@ pub fn load_with(path: &Path, user_actions: &[String]) -> Result<(Config, Vec<St
                     }
                     ("mod_tap", _) => {} // removed feature; ignored so old configs still load
                     ("include", _) => warnings.push(
-                        "[settings] include: put `include = [\"file.toml\"]` at the top level, \
+                        "[settings] include: put `include: [\"file.ntek\"]` at the top level, \
                          outside any table"
                             .into(),
                     ),
-                    ("inherit_default", toml::Value::Boolean(b)) => cfg.inherit_default = *b,
-                    ("inherit_layers", toml::Value::Boolean(b)) => cfg.inherit_layers = *b,
+                    ("inherit_default", Value::Bool(b)) => cfg.inherit_default = *b,
+                    ("inherit_layers", Value::Bool(b)) => cfg.inherit_layers = *b,
                     _ => warnings.push(format!("[settings] unknown or invalid option `{k}`")),
                 }
             }
@@ -335,7 +447,7 @@ pub fn load_with(path: &Path, user_actions: &[String]) -> Result<(Config, Vec<St
             let layer = table_layer(k);
             match layer {
                 Some(l) => {
-                    let Some(lt) = v.as_table() else {
+                    let Value::Object(lt) = v else {
                         warnings.push(format!("[{name}] `{k}` must be a table"));
                         continue;
                     };
@@ -348,6 +460,7 @@ pub fn load_with(path: &Path, user_actions: &[String]) -> Result<(Config, Vec<St
                             v2,
                             dir,
                             user_actions,
+                            validators,
                             &mut warnings,
                         );
                     }
@@ -360,6 +473,7 @@ pub fn load_with(path: &Path, user_actions: &[String]) -> Result<(Config, Vec<St
                     v,
                     dir,
                     user_actions,
+                    validators,
                     &mut warnings,
                 ),
             }
@@ -370,74 +484,6 @@ pub fn load_with(path: &Path, user_actions: &[String]) -> Result<(Config, Vec<St
     Ok((cfg, warnings))
 }
 
-/// `include = ["apps/photoshop.toml"]` pulls other files in, relative to the
-/// file that lists them. Nested includes work; a loop is an error.
-fn read_document(path: &Path, stack: &mut Vec<PathBuf>) -> Result<toml::Table, String> {
-    let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    if stack.contains(&key) {
-        return Err(format!("{}: included twice (include loop)", path.display()));
-    }
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut doc: toml::Table = text
-        .parse()
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    let dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
-
-    let mut includes: Vec<PathBuf> = Vec::new();
-    match doc.remove("include") {
-        None => {}
-        Some(toml::Value::Array(items)) => {
-            for item in items {
-                match item {
-                    toml::Value::String(s) => {
-                        let p = Path::new(&s);
-                        includes.push(if p.is_absolute() {
-                            p.to_path_buf()
-                        } else {
-                            dir.join(p)
-                        });
-                    }
-                    other => {
-                        return Err(format!(
-                            "{}: include entries must be strings, found {other}",
-                            path.display()
-                        ));
-                    }
-                }
-            }
-        }
-        Some(other) => {
-            return Err(format!(
-                "{}: `include` must be an array of file names, found {other}",
-                path.display()
-            ));
-        }
-    }
-
-    stack.push(key);
-    let mut merged = toml::Table::new();
-    for inc in includes {
-        let inc_doc = read_document(&inc, stack)?;
-        merge(&mut merged, inc_doc);
-    }
-    stack.pop();
-
-    merge(&mut merged, doc); // this file overrides what it included
-    Ok(merged)
-}
-
-/// Table values merge key by key (both sides are the same profile); anything
-/// else is replaced by the overriding file.
-fn merge(base: &mut toml::Table, over: toml::Table) {
-    for (k, v) in over {
-        match (base.get_mut(&k), v) {
-            (Some(toml::Value::Table(b)), toml::Value::Table(o)) => merge(b, o),
-            (_, v) => {
-                base.insert(k, v);
-            }
-        }
-    }
-}
 
 #[allow(clippy::too_many_arguments)]
 fn add(
@@ -445,16 +491,17 @@ fn add(
     layer: usize,
     ctx: &str,
     key: &str,
-    v: &toml::Value,
+    v: &Value,
     dir: &Path,
     user_actions: &[String],
+    validators: &[(String, Validator)],
     warnings: &mut Vec<String>,
 ) {
     let Some((vk, _)) = send::key_vk(key) else {
         warnings.push(format!("[{ctx}] unknown key `{key}`"));
         return;
     };
-    match parse_binding(v, dir, user_actions) {
+    match parse_binding(v, dir, user_actions, validators) {
         Ok(b) => {
             prof.layers[layer].insert(vk as u32, Arc::new(b));
         }
@@ -462,9 +509,14 @@ fn add(
     }
 }
 
-fn parse_binding(v: &toml::Value, dir: &Path, user_actions: &[String]) -> Result<Binding, String> {
+fn parse_binding(
+    v: &Value,
+    dir: &Path,
+    user_actions: &[String],
+    validators: &[(String, Validator)],
+) -> Result<Binding, String> {
     match v {
-        toml::Value::String(s) => {
+        Value::Str(s) => {
             let (label, act) = s.split_once('|').unwrap_or(("", s));
             Ok(Binding {
                 label: label.trim().to_string(),
@@ -472,62 +524,104 @@ fn parse_binding(v: &toml::Value, dir: &Path, user_actions: &[String]) -> Result
                 repeat: false,
             })
         }
-        toml::Value::Table(t) => {
-            let get = |a: &str, b: &str| {
-                t.get(a)
-                    .or_else(|| t.get(b))
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("")
+        Value::Object(t) => {
+            let get = |a: &str, b: &str| -> &str {
+                let pick = |name: &str| match t.get(name) {
+                    Some(Value::Str(s)) => Some(s.as_str()),
+                    _ => None,
+                };
+                pick(a).or_else(|| pick(b)).unwrap_or("")
             };
             let action = t.get("action").or_else(|| t.get("cmd"));
             Ok(Binding {
                 label: get("label", "detail").to_string(),
-                action: parse_action_value(action, dir, user_actions)?,
-                repeat: t.get("repeat").and_then(|x| x.as_bool()).unwrap_or(false),
+                action: parse_action_value(action, dir, user_actions, validators)?,
+                repeat: matches!(t.get("repeat"), Some(Value::Bool(true))),
             })
         }
-        _ => Err("expected a string or an inline table".into()),
+        _ => Err("expected a string or an object".into()),
     }
 }
 
-/// Accepts both the string form and the explicit table form:
+/// Resolves a user-action candidate (constructor marker or legacy
+/// `{ key, value }` table) to [`Action::UserEvent`], validating the
+/// payload against the namespace's load-time validator when one exists.
+fn user_event(
+    name: &str,
+    payload: Value,
+    user_actions: &[String],
+    validators: &[(String, Validator)],
+) -> Result<Action, String> {
+    let Some(registered) = user_actions.iter().find(|n| n.eq_ignore_ascii_case(name)) else {
+        return Err(format!(
+            "unknown user action `{name}` (register it with Builder::on_action)"
+        ));
+    };
+    if let Some((_, validate)) = validators.iter().find(|(n, _)| n.eq_ignore_ascii_case(registered)) {
+        if !validate(&payload) {
+            return Err(format!("invalid payload for `{registered}` action: {payload}"));
+        }
+    }
+    Ok(Action::UserEvent {
+        name: registered.to_ascii_lowercase(),
+        payload,
+    })
+}
+
+/// Accepts the string form and the structured object forms:
 ///
-/// ```toml
-/// F13 = { label = "Hue", action = "batchplay:hue:-1" }
-/// F14 = { label = "Hue", action = { key = "batchplay", value = "hue:-1" } }
+/// ```ntek
+/// F13: { label: "Hue", action: batchplay({ channel: "hue", delta: -1 }) }
+/// F14: { label: "Hue", action: { key: "batchplay", value: { channel: "hue", delta: -1 } } }
 /// ```
 fn parse_action_value(
-    v: Option<&toml::Value>,
+    v: Option<&Value>,
     dir: &Path,
     user_actions: &[String],
+    validators: &[(String, Validator)],
 ) -> Result<Action, String> {
     match v {
         None => parse_action("", dir, user_actions),
-        Some(toml::Value::String(s)) => parse_action(s, dir, user_actions),
-        Some(toml::Value::Table(t)) => {
-            let key = t
-                .get("key")
-                .and_then(|x| x.as_str())
-                .ok_or("action.key must be a string")?
-                .trim();
+        Some(Value::Str(s)) => parse_action(s, dir, user_actions),
+        Some(Value::Object(t)) => {
+            // Constructor-call marker (see `user_action_value`).
+            if let Some(Value::Str(name)) = t.get(ACTION_MARKER) {
+                let payload = t.get("payload").cloned().unwrap_or(Value::Null);
+                return user_event(name.trim(), payload, user_actions, validators);
+            }
+            // Legacy hand-written table: { key: "batchplay", value: <any JSON> }.
+            let key = match t.get("key") {
+                Some(Value::Str(s)) => s.trim(),
+                _ => return Err("action.key must be a string".into()),
+            };
             if key.is_empty() {
                 return Err("action.key must not be empty".into());
             }
-            let value = match t.get("value") {
-                None => "",
-                Some(toml::Value::String(s)) => s,
-                Some(_) => return Err("action.value must be a string".into()),
-            };
+            let value = t.get("value").cloned().unwrap_or(Value::Null);
             if key.eq_ignore_ascii_case("none") {
-                if !value.trim().is_empty() {
+                let empty = matches!(value, Value::Null)
+                    || matches!(&value, Value::Str(s) if s.trim().is_empty());
+                if !empty {
                     return Err("`none` does not take a value".into());
                 }
                 return Ok(Action::None);
             }
-            parse_action(&format!("{key}:{value}"), dir, user_actions)
+            // Built-in string actions keep their `{key, value}` table form:
+            // the value is the text after the prefix, as before.
+            if key.eq_ignore_ascii_case("run")
+                || key.eq_ignore_ascii_case("sound")
+                || key.eq_ignore_ascii_case("call")
+            {
+                let Value::Str(s) = &value else {
+                    return Err(format!("`{key}:` action value must be a string"));
+                };
+                return parse_action(&format!("{key}:{s}"), dir, user_actions);
+            }
+            user_event(key, value, user_actions, validators)
         }
         Some(other) => Err(format!(
-            "action must be a string or {{ key = \"...\", value = \"...\" }}, found {other}"
+            "action must be a string, a constructor call like `batchplay({{...}})`, \
+             or {{ key: \"...\", value: ... }}, found {other}"
         )),
     }
 }
@@ -574,16 +668,18 @@ fn parse_action(s: &str, dir: &Path, user_actions: &[String]) -> Result<Action, 
             }
         };
     }
-    // `batchplay:hue:-1` -> UserEvent{ name: "batchplay", payload: "hue:-1" },
-    // but only for namespaces the host registered. Anything else (including
-    // URLs and Windows paths) keeps being parsed as a send string.
-    if let Some((head, payload)) = t.split_once(':') {
+    // Retired string form `batchplay:hue:-1`: user actions are constructor
+    // calls now (`batchplay({ channel: "hue", delta: -1 })`). Report it at
+    // load time instead of silently typing it as a send string. The split
+    // here only recognises the old form to produce that error; anything
+    // else (URLs, Windows paths, ...) keeps being parsed as a send string.
+    if let Some((head, _)) = t.split_once(':') {
         let head = head.trim();
-        if let Some(name) = user_actions.iter().find(|n| n.eq_ignore_ascii_case(head)) {
-            return Ok(Action::UserEvent {
-                name: name.clone(),
-                payload: payload.trim().to_string(),
-            });
+        if user_actions.iter().any(|n| n.eq_ignore_ascii_case(head)) {
+            return Err(format!(
+                "string action `{t}`: `{head}:...` actions are no longer supported; \
+                 call the `{head}(...)` constructor in config.ntek instead"
+            ));
         }
     }
 
@@ -638,26 +734,76 @@ fn table_layer(name: &str) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{OverlayAlign, OverlayLayout, layer_index, mo_action, mo_number, table_layer};
+    use super::{Config, OverlayAlign, OverlayLayout, Value, layer_index, mo_action, mo_number, table_layer};
 
-    /// The bundled config is copied out on first run, so it must parse.
+    fn obj(pairs: Vec<(&str, Value)>) -> Value {
+        Value::object(pairs.into_iter().map(|(k, v)| (k.to_string(), v)))
+    }
+
+    fn s(text: &str) -> Value {
+        Value::Str(text.into())
+    }
+
+    fn i(n: i64) -> Value {
+        Value::Int(n)
+    }
+
+    fn load_doc(doc: &Value) -> (Config, Vec<String>) {
+        super::from_document(doc, std::path::Path::new("."), &[], &[]).unwrap()
+    }
+
+    /// ntek value -> remapme document value (what a host loader hands over).
+    fn convert(v: &ntek::Value) -> Value {
+        match v {
+            ntek::Value::Null | ntek::Value::Void => Value::Null,
+            ntek::Value::Bool(b) => Value::Bool(*b),
+            ntek::Value::Int(n) => Value::Int(*n),
+            ntek::Value::Float(x) => Value::Float(*x),
+            ntek::Value::Str(x) => Value::Str(x.clone()),
+            ntek::Value::Vec(items) => Value::Vec(items.iter().map(convert).collect()),
+            ntek::Value::Object(o) => {
+                Value::Object(o.fields.iter().map(|(k, v)| (k.clone(), convert(v))).collect())
+            }
+            ntek::Value::Option(o) => o.as_ref().map_or(Value::Null, |b| convert(b)),
+            ntek::Value::Result(r) => match r {
+                Ok(v) | Err(v) => convert(v),
+            },
+            ntek::Value::Enum(_, variant) => Value::Str(variant.clone()),
+            ntek::Value::Type(t) => Value::Str(t.to_string()),
+            ntek::Value::Function(_) => Value::Str("<fn>".into()),
+            ntek::Value::Host(_) => Value::Str(v.to_string()),
+        }
+    }
+
+    /// The bundled config is copied out on first run, so it must parse
+    /// cleanly: no warnings, and the expected profiles/bindings present.
     #[test]
     fn shipped_config_loads() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("config.toml");
-        if let Err(e) = super::load(&path) {
-            panic!("{}: {e}", path.display());
-        }
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("config.ntek");
+        // Evaluate the bundled ntek config the way a host loader would.
+        let text = std::fs::read_to_string(&path).unwrap();
+        let engine = ntek::Engine::new();
+        let script = engine.compile_at(&text, &path).unwrap();
+        let doc = engine.call_fn(&script, "config", vec![]).unwrap();
+        let doc = convert(&doc);
+        let (cfg, warnings) = super::from_document(&doc, path.parent().unwrap(), &[], &[])
+            .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(cfg.profiles.contains_key("default"));
+        assert!(cfg.profiles.contains_key("photoshop.exe"));
+        assert_eq!(
+            cfg.lookup(None, 0, 0x7C).map(|b| b.label.clone()).as_deref(),
+            Some("7") // default F13 = "7|7"
+        );
     }
 
     #[test]
     fn overlay_layout_and_align_are_parsed() {
-        let text = "[settings]\n\
-                    overlay_layout = \"list\"\n\
-                    align = \"bottom-left\"\n";
-        let path = std::env::temp_dir().join("remapme-overlay-settings.toml");
-        std::fs::write(&path, text).unwrap();
-        let (cfg, warnings) = super::load_with(&path, &[]).unwrap();
-        let _ = std::fs::remove_file(&path);
+        let doc = obj(vec![(
+            "settings",
+            obj(vec![("overlay_layout", s("list")), ("align", s("bottom-left"))]),
+        )]);
+        let (cfg, warnings) = load_doc(&doc);
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(cfg.overlay_layout, OverlayLayout::List);
         assert_eq!(cfg.overlay_align, OverlayAlign::BottomLeft);
@@ -665,42 +811,33 @@ mod tests {
 
     #[test]
     fn overlay_align_accepts_an_exact_position() {
-        let text = "[settings]\noverlay_align = \"1000:100\"\n";
-        let path = std::env::temp_dir().join("remapme-overlay-exact.toml");
-        std::fs::write(&path, text).unwrap();
-        let (cfg, warnings) = super::load_with(&path, &[]).unwrap();
-        let _ = std::fs::remove_file(&path);
+        let doc = obj(vec![("settings", obj(vec![("overlay_align", s("1000:100"))]))]);
+        let (cfg, warnings) = load_doc(&doc);
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(cfg.overlay_align, OverlayAlign::Exact(1000, 100));
     }
 
     #[test]
     fn list_overlay_size_is_parsed() {
-        let text = "[settings]\nlist_overlay_size = [300, 200]\n";
-        let path = std::env::temp_dir().join("remapme-overlay-listsize.toml");
-        std::fs::write(&path, text).unwrap();
-        let (cfg, warnings) = super::load_with(&path, &[]).unwrap();
-        let _ = std::fs::remove_file(&path);
+        let doc = obj(vec![(
+            "settings",
+            obj(vec![("list_overlay_size", Value::Vec(vec![i(300), i(200)]))]),
+        )]);
+        let (cfg, warnings) = load_doc(&doc);
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(cfg.list_overlay_size, (300, 200));
     }
 
     #[test]
     fn overlay_font_is_parsed() {
-        let text = "[settings]\noverlay_font = \"Bahnschrift\"\n";
-        let path = std::env::temp_dir().join("remapme-overlay-font.toml");
-        std::fs::write(&path, text).unwrap();
-        let (cfg, warnings) = super::load_with(&path, &[]).unwrap();
-        let _ = std::fs::remove_file(&path);
+        let doc = obj(vec![("settings", obj(vec![("overlay_font", s("Bahnschrift"))]))]);
+        let (cfg, warnings) = load_doc(&doc);
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(cfg.overlay_font, "Bahnschrift");
 
         // Empty / whitespace falls back to the default family.
-        let text = "[settings]\noverlay_font = \"   \"\n";
-        let path = std::env::temp_dir().join("remapme-overlay-font.toml");
-        std::fs::write(&path, text).unwrap();
-        let (cfg, _) = super::load_with(&path, &[]).unwrap();
-        let _ = std::fs::remove_file(&path);
+        let doc = obj(vec![("settings", obj(vec![("overlay_font", s("   "))]))]);
+        let (cfg, _) = load_doc(&doc);
         assert_eq!(cfg.overlay_font, "Segoe UI");
     }
 
@@ -745,12 +882,18 @@ mod tests {
         use crate::config::Action;
         use crate::state::layer_bit;
 
-        let text = "[default]\nF13 = \"M1|MO(1)\"\nF15 = \"B|b\"\n\
-                    [default.M1]\nF14 = \"M2|MO(2)\"\nF15 = \"A|a\"\n";
-        let path = std::env::temp_dir().join("remapme-nested-layers.toml");
-        std::fs::write(&path, text).unwrap();
-        let cfg = super::load(&path).unwrap();
-        let _ = std::fs::remove_file(&path);
+        let doc = obj(vec![(
+            "default",
+            obj(vec![
+                ("F13", s("M1|MO(1)")),
+                ("F15", s("B|b")),
+                (
+                    "M1",
+                    obj(vec![("F14", s("M2|MO(2)")), ("F15", s("A|a"))]),
+                ),
+            ]),
+        )]);
+        let cfg = load_doc(&doc).0;
 
         let (f13, f14, f15) = (0x7Cu32, 0x7Du32, 0x7Eu32);
         let m1 = layer_bit(1);
@@ -772,52 +915,18 @@ mod tests {
         assert_eq!(label(0, f15).as_deref(), Some("B"));
     }
 
-    #[test]
-    fn included_files_merge_into_profiles() {
-        use crate::state::layer_bit;
-
-        let dir = std::env::temp_dir().join("remapme-include-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("apps")).unwrap();
-        std::fs::write(
-            dir.join("apps/photoshop.toml"),
-            "[\"photoshop.exe\"]\nF13 = \"A|a\"\n[\"photoshop.exe\".M1]\nF14 = \"B|b\"\n",
-        )
-        .unwrap();
-        std::fs::write(
-            dir.join("main.toml"),
-            "include = [\"apps/photoshop.toml\"]\n[\"photoshop.exe\"]\nF13 = \"C|c\"\nF15 = \"E|e\"\n",
-        )
-        .unwrap();
-
-        let cfg = super::load(&dir.join("main.toml")).unwrap();
-        let label = |layers: u16, vk: u32| {
-            cfg.lookup(Some("photoshop.exe"), layers, vk)
-                .map(|b| b.label.clone())
-        };
-        // the including file wins, the included M1 table is still there
-        assert_eq!(label(0, 0x7C).as_deref(), Some("C"));
-        assert_eq!(label(0, 0x7E).as_deref(), Some("E"));
-        assert_eq!(label(layer_bit(1), 0x7D).as_deref(), Some("B"));
-
-        // include loop is reported, not followed
-        std::fs::write(dir.join("a.toml"), "include = [\"b.toml\"]\n").unwrap();
-        std::fs::write(dir.join("b.toml"), "include = [\"a.toml\"]\n").unwrap();
-        match super::load(&dir.join("a.toml")) {
-            Ok(_) => panic!("an include loop must be an error"),
-            Err(err) => assert!(err.contains("include loop"), "{err}"),
-        }
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 
     #[test]
     fn bad_bindings_are_warnings_not_fatal() {
-        let text = "[default]\nF13 = \"A|a\"\nNotAKey = \"B|b\"\nF14 = \"C|call:nope\"\n";
-        let path = std::env::temp_dir().join("remapme-warning-bindings.toml");
-        std::fs::write(&path, text).unwrap();
-
-        let (cfg, warnings) = super::load_with(&path, &[]).unwrap();
+        let doc = obj(vec![(
+            "default",
+            obj(vec![
+                ("F13", s("A|a")),
+                ("NotAKey", s("B|b")),
+                ("F14", s("C|call:nope")),
+            ]),
+        )]);
+        let (cfg, warnings) = load_doc(&doc);
 
         // the valid binding still loaded, the broken ones were skipped
         assert!(cfg.lookup(None, 0, 0x7C).is_some());
@@ -825,29 +934,45 @@ mod tests {
         assert_eq!(warnings.len(), 2, "{warnings:?}");
         assert!(warnings.iter().any(|w| w.contains("unknown key")));
         assert!(warnings.iter().any(|w| w.contains("unknown call:nope")));
-
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn actions_accept_key_value_tables() {
         use crate::config::Action;
 
-        let text = "[default]\n\
-                    F13 = { label = \"Hue\", action = { key = \"batchplay\", value = \"hue:-1\" } }\n\
-                    F14 = { label = \"Mute\", action = { key = \"none\" } }\n\
-                    F15 = { label = \"Run\", action = { key = \"run\", value = \"notepad\" } }\n";
-        let path = std::env::temp_dir().join("remapme-action-tables.toml");
-        std::fs::write(&path, text).unwrap();
+        let binding = |label: &str, action: Value| {
+            obj(vec![("label", s(label)), ("action", action)])
+        };
+        let doc = obj(vec![(
+            "default",
+            obj(vec![
+                (
+                    "F13",
+                    binding(
+                        "Hue",
+                        obj(vec![("key", s("batchplay")), ("value", s("hue:-1"))]),
+                    ),
+                ),
+                ("F14", binding("Mute", obj(vec![("key", s("none"))]))),
+                (
+                    "F15",
+                    binding(
+                        "Run",
+                        obj(vec![("key", s("run")), ("value", s("notepad"))]),
+                    ),
+                ),
+            ]),
+        )]);
 
         let names = vec!["batchplay".to_string()];
-        let (cfg, warnings) = super::load_with(&path, &names).unwrap();
+        let (cfg, warnings) =
+            super::from_document(&doc, std::path::Path::new("."), &names, &[]).unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
 
         match &cfg.lookup(None, 0, 0x7C).unwrap().action {
             Action::UserEvent { name, payload } => {
                 assert_eq!(name, "batchplay");
-                assert_eq!(payload, "hue:-1");
+                assert_eq!(payload, &Value::Str("hue:-1".into()));
             }
             other => panic!("expected UserEvent, got {}", action_kind(other)),
         }
@@ -859,26 +984,55 @@ mod tests {
             Action::Run(cmd) => assert_eq!(cmd, "notepad"),
             other => panic!("expected Run, got {}", action_kind(other)),
         }
-
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn registered_namespaces_become_user_events() {
         use crate::config::Action;
 
-        let text = "[default]\nF13 = \"Hue|batchplay:hue:-1\"\n\
-                    F14 = \"Site|https://example.com\"\n";
-        let path = std::env::temp_dir().join("remapme-user-actions.toml");
-        std::fs::write(&path, text).unwrap();
+        // Constructor-call form (as a document): a typed object payload,
+        // checked against the namespace's validator when the config loads.
+        let marker = |payload: Value| {
+            obj(vec![
+                (super::ACTION_MARKER, s("batchplay")),
+                ("payload", payload),
+            ])
+        };
+        let doc = obj(vec![(
+            "default",
+            obj(vec![
+                (
+                    "F13",
+                    obj(vec![
+                        ("label", s("Hue")),
+                        (
+                            "action",
+                            marker(obj(vec![("channel", s("hue")), ("delta", i(-1))])),
+                        ),
+                    ]),
+                ),
+                ("F14", s("Site|https://example.com")),
+            ]),
+        )]);
 
         let names = vec!["batchplay".to_string()];
-        let (cfg, warnings) = super::load_with(&path, &names).unwrap();
+        let validators: Vec<(String, crate::user::Validator)> = vec![(
+            "batchplay".to_string(),
+            std::sync::Arc::new(|p: &Value| {
+                matches!(p, Value::Object(o) if o.contains_key("channel"))
+            }),
+        )];
+        let dir = std::path::Path::new(".");
+        let (cfg, warnings) = super::from_document(&doc, dir, &names, &validators).unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
         match &cfg.lookup(None, 0, 0x7C).unwrap().action {
             Action::UserEvent { name, payload } => {
                 assert_eq!(name, "batchplay");
-                assert_eq!(payload, "hue:-1");
+                let Value::Object(o) = payload else {
+                    panic!("expected object payload, got {payload}")
+                };
+                assert_eq!(o.get("channel"), Some(&Value::Str("hue".into())));
+                assert_eq!(o.get("delta"), Some(&Value::Int(-1)));
             }
             other => panic!("expected UserEvent, got {}", action_kind(other)),
         }
@@ -888,14 +1042,39 @@ mod tests {
             Action::Send(_)
         ));
 
-        // without the registration the same binding stays a send string
-        let cfg = super::load(&path).unwrap();
+        // a payload the validator rejects is a load-time warning, skipped
+        let bad = obj(vec![(
+            "default",
+            obj(vec![(
+                "F13",
+                obj(vec![
+                    ("label", s("Hue")),
+                    ("action", marker(obj(vec![("wrong", i(1))]))),
+                ]),
+            )]),
+        )]);
+        let (cfg, warnings) = super::from_document(&bad, dir, &names, &validators).unwrap();
+        assert!(cfg.lookup(None, 0, 0x7C).is_none());
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("invalid payload"), "{warnings:?}");
+
+        // the retired string form is reported at load, not typed as keys
+        let legacy = obj(vec![(
+            "default",
+            obj(vec![("F13", s("Hue|batchplay:hue:-1"))]),
+        )]);
+        let (cfg, warnings) = super::from_document(&legacy, dir, &names, &[]).unwrap();
+        assert!(cfg.lookup(None, 0, 0x7C).is_none());
+        assert!(
+            warnings.iter().any(|w| w.contains("no longer supported")),
+            "{warnings:?}"
+        );
+        // without the registration the same string is just a send string
+        let (cfg, _) = super::from_document(&legacy, dir, &[], &[]).unwrap();
         assert!(matches!(
             cfg.lookup(None, 0, 0x7C).unwrap().action,
             Action::Send(_)
         ));
-
-        let _ = std::fs::remove_file(&path);
     }
 
     fn action_kind(a: &crate::config::Action) -> &'static str {

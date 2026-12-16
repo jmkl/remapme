@@ -160,6 +160,24 @@ pub fn key_vk(name: &str) -> Option<(u16, bool)> {
     Some((vk.0, ext))
 }
 
+/// Every spelled-out name [`key_vk`] accepts, one canonical name per
+/// key (aliases like `return`/`escape` resolve too but are not
+/// listed). Hosts generating config constants (QuickRestore's
+/// `key.ntek`) iterate this list; `F1`–`F24`, `Numpad0`–`9`, and
+/// single characters are handled dynamically by `key_vk` itself.
+pub const NAMED_KEYS: &[&str] = &[
+    "enter", "tab", "esc", "space", "backspace", "delete", "insert", "home", "end", "pageup",
+    "pagedown", "up", "down", "left", "right", "printscreen", "capslock", "numlock",
+    "scrolllock", "pause", "help", "sleep", "ctrl", "lctrl", "rctrl", "alt", "lalt", "ralt",
+    "shift", "lshift", "rshift", "win", "rwin", "apps", "semicolon", "equals", "comma", "minus",
+    "period", "slash", "backtick", "lbracket", "backslash", "rbracket", "quote", "oem102",
+    "numpadmul", "numpadadd", "numpadsub", "numpaddot", "numpaddiv", "numpadenter", "volume_up",
+    "volume_down", "volume_mute", "media_play_pause", "media_next", "media_prev", "media_stop",
+    "launch_mail", "launch_media", "launch_app1", "launch_app2", "browser_back",
+    "browser_forward", "browser_refresh", "browser_stop", "browser_search", "browser_favorites",
+    "browser_home",
+];
+
 /// Display name for a virtual key, e.g. `0x7C` -> "F13", `0x41` -> "A". Used by
 /// the list overlay; keys that are not in the config vocabulary fall back to hex.
 pub fn vk_name(vk: u16) -> String {
@@ -567,6 +585,20 @@ mod tests {
                 Some(vk),
                 "{vk:#04X} -> {name}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod named_keys_tests {
+    use super::{key_vk, NAMED_KEYS};
+
+    #[test]
+    fn every_named_key_resolves_and_is_unique() {
+        let mut seen = std::collections::HashSet::new();
+        for name in NAMED_KEYS {
+            assert!(key_vk(name).is_some(), "`{name}` must resolve via key_vk");
+            assert!(seen.insert(*name), "duplicate `{name}` in NAMED_KEYS");
         }
     }
 }

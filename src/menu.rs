@@ -143,7 +143,7 @@ pub fn reload() {
     }
     let _guard = ReloadGuard;
     let Some(path) = CFG_PATH.get() else { return };
-    match config::load_with(path, &crate::user::names()) {
+    match crate::load_config(path) {
         Ok((c, warnings)) => {
             if let Ok(mut g) = RT.lock() {
                 if let Some(rt) = g.as_mut() {

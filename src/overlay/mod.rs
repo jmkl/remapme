@@ -7,12 +7,12 @@
 mod list;
 mod macropad;
 mod theme;
-mod view;
+pub(crate) mod view;
 
 use std::{
     ffi::c_void,
     sync::{
-        Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::Instant,
@@ -57,6 +57,32 @@ struct Anim {
 
 static ANIM: Mutex<Option<Anim>> = Mutex::new(None);
 static VIEW: Mutex<Option<view::View>> = Mutex::new(None);
+
+/// Host callback receiving view snapshots for host-rendered overlays
+/// (see `Builder::on_overlay_view`). `Some(view)` = show this view,
+/// `None` = hide. Fired from the same refresh path that paints the
+/// built-in window, whether or not that window exists.
+static VIEW_CB: OnceLock<Arc<dyn Fn(Option<view::View>) + Send + Sync>> = OnceLock::new();
+static CB_SHOWN: AtomicBool = AtomicBool::new(false);
+
+pub fn set_view_callback(cb: Arc<dyn Fn(Option<view::View>) + Send + Sync>) {
+    let _ = VIEW_CB.set(cb);
+}
+
+fn publish_shown(view: &view::View) {
+    if let Some(cb) = VIEW_CB.get() {
+        CB_SHOWN.store(true, Ordering::Relaxed);
+        cb(Some(view.clone()));
+    }
+}
+
+fn publish_hidden() {
+    if CB_SHOWN.swap(false, Ordering::Relaxed) {
+        if let Some(cb) = VIEW_CB.get() {
+            cb(None);
+        }
+    }
+}
 
 /// Overshoots past 1 before settling on it -> the window rises above its target, then drops back.
 fn ease_out_back(t: f32) -> f32 {
@@ -477,7 +503,6 @@ unsafe fn anim_step(hwnd: HWND) {
 }
 
 pub unsafe fn on_overlay(hwnd: HWND, fired: u32) {
-    let Some(ov) = overlay_hwnd() else { return };
     let Some((cfg, layers, held)) = snapshot() else {
         return;
     };
@@ -486,19 +511,24 @@ pub unsafe fn on_overlay(hwnd: HWND, fired: u32) {
     } else {
         cfg.overlay
     };
+    let ov = overlay_hwnd();
     if mode == OverlayMode::Off {
         cancel_anim(hwnd);
-        let _ = ShowWindow(ov, SW_HIDE);
+        if let Some(ov) = ov {
+            let _ = ShowWindow(ov, SW_HIDE);
+        }
+        publish_hidden();
         return;
     }
     // Held or latched: either way a layer is active. Only a physically held MO
     // key pins the overlay open; a latched layer just flashes with each action
     // and then hides again.
     let active = layers != 0;
-    let visible = IsWindowVisible(ov).as_bool();
+    let visible = ov.map(|h| IsWindowVisible(h).as_bool()).unwrap_or(false);
     let want_show =
         mode == OverlayMode::Always || active || (mode == OverlayMode::Flash && fired != 0);
     if !want_show && !visible {
+        publish_hidden();
         return;
     }
 
@@ -507,10 +537,8 @@ pub unsafe fn on_overlay(hwnd: HWND, fired: u32) {
     if let Ok(mut g) = VIEW.lock() {
         *g = Some(view.clone());
     }
+    publish_shown(&view);
 
-    if want_show {
-        show_overlay(hwnd, ov, &cfg, &view);
-    }
     if mode == OverlayMode::Always || held {
         let _ = KillTimer(Some(hwnd), T_HIDE);
     } else {
@@ -519,7 +547,12 @@ pub unsafe fn on_overlay(hwnd: HWND, fired: u32) {
     if fired != 0 {
         SetTimer(Some(hwnd), T_HOT, 250, None);
     }
-    let _ = InvalidateRect(Some(ov), None, false);
+    if let Some(ov) = ov {
+        if want_show {
+            show_overlay(hwnd, ov, &cfg, &view);
+        }
+        let _ = InvalidateRect(Some(ov), None, false);
+    }
 }
 
 unsafe extern "system" fn overlay_proc(
@@ -607,6 +640,7 @@ pub unsafe fn on_timer(hwnd: HWND, id: usize) {
                     && !OVERLAY_FORCE.load(Ordering::Relaxed)
                     && cfg.overlay != OverlayMode::Always
                 {
+                    publish_hidden();
                     if let Some(ov) = overlay_hwnd() {
                         hide_overlay(hwnd, ov, &cfg);
                     }
@@ -616,9 +650,17 @@ pub unsafe fn on_timer(hwnd: HWND, id: usize) {
         T_ANIM => anim_step(hwnd),
         T_HOT => {
             let _ = KillTimer(Some(hwnd), T_HOT);
-            if let Ok(mut g) = VIEW.lock() {
+            let refreshed = if let Ok(mut g) = VIEW.lock() {
                 if let Some(v) = g.as_mut() {
                     v.hot = 0;
+                }
+                g.clone()
+            } else {
+                None
+            };
+            if let Some(v) = refreshed {
+                if CB_SHOWN.load(Ordering::Relaxed) {
+                    publish_shown(&v);
                 }
             }
             if let Some(ov) = overlay_hwnd() {

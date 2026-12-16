@@ -22,6 +22,10 @@ use std::{
     },
     thread,
 };
+pub use config::Value;
+pub use config::OverlayLayout;
+pub use overlay::view::{Row as OverlayRow, View as OverlayView};
+pub use send::NAMED_KEYS;
 pub use user::{ActionEvent, UserActions};
 
 use config::{Action, BASE, Binding, layer_name};
@@ -283,21 +287,38 @@ fn worker(rx: mpsc::Receiver<Job>) {
 }
 
 // --------------------------------------------------------------------- main
+/// Directory holding the active `config.ntek` (and siblings it loads, like
+/// `apps/`): the builder override once spawned, else the loaded config
+/// file's directory, else the default `%USERPROFILE%\.config\remapme`.
 pub fn config_dir() -> Option<PathBuf> {
-    config_path()?.parent().map(Path::to_path_buf)
+    if let Some(p) = CFG_PATH.get().and_then(|p| p.parent()) {
+        return Some(p.to_path_buf());
+    }
+    if let Some(d) = CONFIG_ROOT.get() {
+        return Some(d.clone());
+    }
+    config_path_in(None)?.parent().map(Path::to_path_buf)
 }
 
-/// %USERPROFILE%\.config\remapme\config.toml, created from the bundled default on first run.
-fn config_path() -> Option<PathBuf> {
-    let user = std::env::var("USERPROFILE").ok()?;
-    let dir = Path::new(&user).join(".config").join("remapme");
+static CONFIG_ROOT: OnceLock<PathBuf> = OnceLock::new();
+
+/// `<dir>\config.ntek`, created from the bundled default on first run.
+/// `dir` defaults to `%USERPROFILE%\.config\remapme` (see `Builder::config_dir`).
+fn config_path_in(override_dir: Option<&Path>) -> Option<PathBuf> {
+    let dir = match override_dir {
+        Some(d) => d.to_path_buf(),
+        None => {
+            let user = std::env::var("USERPROFILE").ok()?;
+            Path::new(&user).join(".config").join("remapme")
+        }
+    };
     if let Err(err) = std::fs::create_dir_all(&dir) {
         msgbox(&format!("Can't create {}: {err}", dir.display()));
         return None;
     }
-    let file = dir.join("config.toml");
+    let file = dir.join("config.ntek");
     if !file.exists() {
-        if let Err(err) = std::fs::write(&file, include_str!("../config.toml")) {
+        if let Err(err) = std::fs::write(&file, include_str!("../config.ntek")) {
             msgbox(&format!("Can't write {}: {err}", file.display()));
             return None;
         }
@@ -350,14 +371,24 @@ pub fn exit() {
 /// ```
 pub struct Builder {
     handlers: HashMap<String, user::Handler>,
+    validators: HashMap<String, user::Validator>,
     tray: bool,
+    overlay: bool,
+    overlay_view_cb: Option<Arc<dyn Fn(Option<OverlayView>) + Send + Sync>>,
+    config_dir: Option<PathBuf>,
+    config_loader: Option<user::ConfigLoader>,
 }
 
 /// Starts building a remapper with user-space actions.
 pub fn builder() -> Builder {
     Builder {
         handlers: HashMap::new(),
+        validators: HashMap::new(),
         tray: true,
+        overlay: true,
+        overlay_view_cb: None,
+        config_dir: None,
+        config_loader: None,
     }
 }
 
@@ -376,9 +407,73 @@ impl Builder {
         self
     }
 
-    /// Registers a namespace, e.g. `"batchplay"`. Bindings whose action starts
-    /// with `<name>:` are then delivered to `handler` instead of being parsed
-    /// as send strings. Names are case-insensitive and cannot shadow the
+    /// Shows remapme's own overlay window. Enabled by default; disable
+    /// it when the host renders overlay views itself (see
+    /// `on_overlay_view`). Layer tracking, publishing and all hook
+    /// behavior are unaffected either way.
+    ///
+    /// ```no_run
+    /// remapme::builder().overlay(false).spawn();
+    /// ```
+    pub fn overlay(mut self, enabled: bool) -> Self {
+        self.overlay = enabled;
+        self
+    }
+
+    /// Register a callback receiving overlay view snapshots whenever
+    /// the overlay would paint: `Some(view)` = show this view,
+    /// `None` = hide. Invoked on the remapper window thread — it must
+    /// be cheap and non-blocking (forward the snapshot, don't render
+    /// or lock long); hosts typically post it to their UI thread.
+    ///
+    /// ```no_run
+    /// remapme::builder()
+    ///     .overlay(false)
+    ///     .on_overlay_view(|view| { /* forward to host UI */ })
+    ///     .spawn();
+    /// ```
+    pub fn on_overlay_view<F>(mut self, f: F) -> Self
+    where
+        F: Fn(Option<OverlayView>) + Send + Sync + 'static,
+    {
+        self.overlay_view_cb = Some(Arc::new(f));
+        self
+    }
+
+    /// Sets the directory holding `config.ntek` (and any sibling files it
+    /// loads, like `apps/`). Defaults to `%USERPROFILE%\.config\remapme`.
+    ///
+    /// Hosts with their own config directory (QuickRestore) should pass it
+    /// here so both configs live side by side; `config.ntek` is seeded from
+    /// the bundled default if missing. A config file passed as argv[1]
+    /// still wins over this directory.
+    pub fn config_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.config_dir = Some(dir.into());
+        self
+    }
+
+    /// Sets how the config file is evaluated into a [`Value`] document.
+    /// Remapme is format-agnostic: the host embeds its config engine
+    /// (QuickRestore uses ntek, registering one constructor per namespace
+    /// so scripts can write `batchplay({ channel: "hue", delta: -1 })`)
+    /// and hands back the document; remapme only walks it. The loader is
+    /// called on the window thread for the initial load and every reload,
+    /// with the resolved config path and the registered namespaces.
+    ///
+    /// Without a loader, `spawn()` fails with a message box instead of
+    /// guessing a format.
+    pub fn config_loader<F>(mut self, loader: F) -> Self
+    where
+        F: Fn(&Path, &[String]) -> std::result::Result<config::Value, String> + Send + Sync + 'static,
+    {
+        self.config_loader = Some(Arc::new(loader));
+        self
+    }
+
+    /// Registers a namespace, e.g. `"batchplay"`. The config script can then
+    /// call a constructor of that name, `batchplay({ channel: "hue", delta: -1 })`,
+    /// and the resulting action is delivered to `handler` with the payload as a
+    /// typed `Value`. Names are case-insensitive and cannot shadow the
     /// built-in `sound:`, `run:` or `call:` prefixes.
     ///
     /// The handler runs on the action worker thread (the same thread that
@@ -400,8 +495,9 @@ impl Builder {
             "invalid user action namespace `{name}`: use ASCII letters, digits, `-` or `_`, \
              and do not shadow sound:/run:/call:"
         );
-        self.handlers
-            .insert(name.to_ascii_lowercase(), Box::new(handler));
+        let lower = name.to_ascii_lowercase();
+        self.validators.insert(lower.clone(), Arc::new(|_| true));
+        self.handlers.insert(lower, Box::new(handler));
         self
     }
 
@@ -410,10 +506,16 @@ impl Builder {
     /// each variant. The handler gets the enum, so it can `match` on it.
     ///
     /// ```no_run
-    /// use remapme::UserActions;
+    /// use remapme::{UserActions, Value};
+    ///
+    /// /// What `batchplay({...})` carries in the config script, as a struct.
+    /// struct BatchplayPayload {
+    ///     channel: String,
+    ///     delta: i64,
+    /// }
     ///
     /// enum AppAction {
-    ///     Batchplay(String),
+    ///     Batchplay(BatchplayPayload),
     ///     Mute,
     /// }
     ///
@@ -422,9 +524,20 @@ impl Builder {
     ///         &["batchplay", "mute"]
     ///     }
     ///
-    ///     fn parse(namespace: &str, payload: &str) -> Option<Self> {
+    ///     fn parse(namespace: &str, payload: &Value) -> Option<Self> {
     ///         Some(match namespace {
-    ///             "batchplay" => AppAction::Batchplay(payload.to_string()),
+    ///             "batchplay" => {
+    ///                 let Value::Object(o) = payload else { return None };
+    ///                 let channel = match o.get("channel") {
+    ///                     Some(Value::Str(s)) => s.clone(),
+    ///                     _ => return None,
+    ///                 };
+    ///                 let delta = match o.get("delta") {
+    ///                     Some(Value::Int(n)) => *n,
+    ///                     _ => return None,
+    ///                 };
+    ///                 AppAction::Batchplay(BatchplayPayload { channel, delta })
+    ///             }
     ///             "mute" => AppAction::Mute,
     ///             _ => return None,
     ///         })
@@ -433,10 +546,11 @@ impl Builder {
     ///
     /// remapme::builder()
     ///     .on_actions(|action| match action {
-    ///         AppAction::Batchplay(payload) => println!("{payload}"),
+    ///         AppAction::Batchplay(p) => println!("{} {}", p.channel, p.delta),
     ///         AppAction::Mute => {}
     ///     })
     ///     .spawn();
+    /// // In config.ntek: action: batchplay({ channel: "hue", delta: -1 })
     /// ```
     ///
     /// # Panics
@@ -454,9 +568,17 @@ impl Builder {
                 "invalid user action namespace `{name}`: use ASCII letters, digits, `-` or `_`, \
                  and do not shadow sound:/run:/call:"
             );
+            let lower = name.to_ascii_lowercase();
+            // The same parse doubles as the load-time validator: a payload
+            // it rejects becomes a config-load warning, not a silent no-op
+            // at keypress time.
+            self.validators.insert(
+                lower.clone(),
+                Arc::new(move |payload: &Value| A::parse(name, payload).is_some()),
+            );
             let handler = Arc::clone(&handler);
             self.handlers.insert(
-                name.to_ascii_lowercase(),
+                lower,
                 Box::new(move |ev: ActionEvent| {
                     if let Some(action) = A::parse(name, &ev.payload) {
                         handler(action);
@@ -471,11 +593,19 @@ impl Builder {
     /// when enabled. Blocks until the message loop exits.
     pub fn spawn(self) {
         let show_tray = self.tray;
-        if user::install(self.handlers).is_err() {
+        if let Some(d) = &self.config_dir {
+            let _ = CONFIG_ROOT.set(d.clone());
+        }
+        if user::install(self.handlers, self.validators, self.config_loader).is_err() {
             msgbox("remapme::spawn() can only be called once");
             return;
         }
-        run_app(show_tray);
+        run_app(
+            show_tray,
+            self.config_dir.as_deref(),
+            self.overlay,
+            self.overlay_view_cb.clone(),
+        );
     }
 }
 
@@ -485,14 +615,35 @@ pub fn spawn() {
     builder().spawn();
 }
 
-fn run_app(show_tray: bool) {
+/// Loads and converts the config at `path` through the host-provided
+/// loader (see `Builder::config_loader`). Used for the initial load and
+/// tray reloads alike.
+pub(crate) fn load_config(
+    path: &Path,
+) -> std::result::Result<(config::Config, Vec<String>), String> {
+    let Some(loader) = user::loader() else {
+        return Err(
+            "no config loader configured (Builder::config_loader)".to_string(),
+        );
+    };
+    let doc = loader(path, &user::names())?;
+    let dir = path.parent().unwrap_or(Path::new("."));
+    config::from_document(&doc, dir, &user::names(), &user::validators())
+}
+
+fn run_app(
+    show_tray: bool,
+    config_dir: Option<&Path>,
+    overlay_enabled: bool,
+    view_cb: Option<Arc<dyn Fn(Option<OverlayView>) + Send + Sync>>,
+) {
     let path = std::env::args_os()
         .nth(1)
         .map(PathBuf::from)
-        .or_else(config_path)
-        .unwrap_or_else(|| PathBuf::from("config.toml"));
+        .or_else(|| config_path_in(config_dir))
+        .unwrap_or_else(|| PathBuf::from("config.ntek"));
 
-    let (cfg, warnings) = match config::load_with(&path, &user::names()) {
+    let (cfg, warnings) = match load_config(&path) {
         Ok(loaded) => loaded,
         Err(e) => {
             msgbox(&e);
@@ -520,12 +671,16 @@ fn run_app(show_tray: bool) {
         paused: false,
     });
 
-    if let Err(e) = unsafe { run(show_tray) } {
+    if let Err(e) = unsafe { run(show_tray, overlay_enabled, view_cb) } {
         msgbox(&e.to_string());
     }
 }
 
-unsafe fn run(show_tray: bool) -> Result<()> {
+unsafe fn run(
+    show_tray: bool,
+    overlay_enabled: bool,
+    view_cb: Option<Arc<dyn Fn(Option<OverlayView>) + Send + Sync>>,
+) -> Result<()> {
     let _ = SetProcessDPIAware(); // crisp overlay text instead of bitmap-stretched
     let hinst: HINSTANCE = GetModuleHandleW(None)?.into();
     let class = w!("MacropadRemapperWnd");
@@ -562,8 +717,13 @@ unsafe fn run(show_tray: bool) -> Result<()> {
         menu::add_tray(hwnd);
     }
 
-    let ov = overlay::create_overlay(hinst)?;
-    OVERLAY.store(ov.0 as isize, Ordering::Relaxed);
+    if let Some(cb) = &view_cb {
+        overlay::set_view_callback(cb.clone());
+    }
+    if overlay_enabled {
+        let ov = overlay::create_overlay(hinst)?;
+        OVERLAY.store(ov.0 as isize, Ordering::Relaxed);
+    }
     post_overlay(0); // honours overlay = "always" on startup
 
     let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_proc), Some(hinst), 0)?;
@@ -594,4 +754,25 @@ unsafe fn run(show_tray: bool) -> Result<()> {
     OVERLAY.store(0, Ordering::Relaxed);
     TRAY.store(0, Ordering::Relaxed);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_path_in_override_seeds_bundled_config() {
+        let dir = std::env::temp_dir().join(format!("remapme-cfg-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = config_path_in(Some(&dir)).expect("config path in override dir");
+        assert_eq!(file, dir.join("config.ntek"));
+        let text = std::fs::read_to_string(&file).expect("seeded config readable");
+        assert!(text.contains("fn config()"), "seeded from bundled config.ntek");
+        // second call must not overwrite an existing file
+        std::fs::write(&file, "// user edited\n").unwrap();
+        let again = config_path_in(Some(&dir)).expect("config path again");
+        assert_eq!(again, file);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "// user edited\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

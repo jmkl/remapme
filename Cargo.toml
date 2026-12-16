@@ -4,10 +4,11 @@ version = "0.0.1"
 edition = "2024"
 
 [dependencies]
-toml = "0.8"
 
+# Only for examples/tests: the library itself is config-format agnostic
+# (hosts embed their own config engine and inject a loader).
 [dev-dependencies]
-serde_json = "1"
+ntek = { path = "../ntek-language" }
 
 [dependencies.windows]
 path = "../windows-rs/crates/libs/windows"

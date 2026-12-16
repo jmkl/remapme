@@ -14,35 +14,35 @@ use crate::{
 
 /// One `key : description` line in the list layout.
 #[derive(Clone)]
-pub(crate) struct Row {
-    pub(crate) key: String,
-    pub(crate) label: String,
-    pub(crate) vk: u32,
+pub struct Row {
+    pub key: String,
+    pub label: String,
+    pub vk: u32,
 }
 
 #[derive(Clone)]
-pub(crate) struct View {
-    pub(crate) exe: String,
-    pub(crate) layer: u8,
-    pub(crate) layout: OverlayLayout,
+pub struct View {
+    pub exe: String,
+    pub layer: u8,
+    pub layout: OverlayLayout,
     /// True when this surface is painted with per-pixel alpha
     /// (`UpdateLayeredWindow`): the non-acrylic list card.
-    pub(crate) perpixel: bool,
+    pub perpixel: bool,
     /// F13..F24, row-major, 4 columns.
-    pub(crate) cells: [String; 12],
+    pub cells: [String; 12],
     /// Per knob row: ccw, press, cw (Numpad1..9).
-    pub(crate) knobs: [[String; 3]; 3],
+    pub knobs: [[String; 3]; 3],
     /// Every bound key in the active layer, sorted for the list layout.
-    pub(crate) rows: Vec<Row>,
+    pub rows: Vec<Row>,
     /// VK that just fired.
-    pub(crate) hot: u32,
+    pub hot: u32,
     /// Keys to highlight: the one that just fired, plus open MO keys.
-    pub(crate) hot_vks: HashSet<u32>,
-    pub(crate) acrylic: bool,
+    pub hot_vks: HashSet<u32>,
+    pub acrylic: bool,
     /// Background opacity for the non-acrylic per-pixel alpha path.
-    pub(crate) opacity: u8,
+    pub opacity: u8,
     /// GDI font family for the overlay text.
-    pub(crate) font: String,
+    pub font: String,
 }
 
 /// The vks the macropad draws: F13..F24 then Numpad1..9.
@@ -84,7 +84,11 @@ fn describe(action: &Action) -> String {
             .unwrap_or_default(),
         Action::Run(c) => c.clone(),
         Action::UserEvent { name, payload } => {
-            if payload.is_empty() {
+            let empty = matches!(payload, crate::config::Value::Null)
+                || matches!(payload, crate::config::Value::Str(s) if s.is_empty())
+                || matches!(payload, crate::config::Value::Object(o) if o.is_empty())
+                || matches!(payload, crate::config::Value::Vec(v) if v.is_empty());
+            if empty {
                 name.clone()
             } else {
                 format!("{name}: {payload}")
@@ -212,20 +216,40 @@ mod tests {
         v.rows.iter().map(|r| r.key.as_str()).collect()
     }
 
+    fn obj(pairs: Vec<(&str, crate::config::Value)>) -> crate::config::Value {
+        crate::config::Value::object(
+            pairs.into_iter().map(|(k, v)| (k.to_string(), v)),
+        )
+    }
+
+    fn s(text: &str) -> crate::config::Value {
+        crate::config::Value::Str(text.into())
+    }
+
+    fn load_doc(doc: &crate::config::Value) -> (crate::config::Config, Vec<String>) {
+        crate::config::from_document(doc, std::path::Path::new("."), &[], &[]).unwrap()
+    }
+
     #[test]
     fn list_rows_follow_the_active_layer() {
-        let text = "[settings]\n\
-                    overlay_layout = \"list\"\n\
-                    [default]\n\
-                    F13 = \"Base F13|a\"\n\
-                    F14 = \"Base F14|b\"\n\
-                    [default.M1]\n\
-                    F13 = \"Layer F13|c\"\n\
-                    Numpad1 = \"Vol -|{Volume_Down}\"\n";
-        let path = std::env::temp_dir().join("remapme-list-rows.toml");
-        std::fs::write(&path, text).unwrap();
-        let (cfg, warnings) = crate::config::load_with(&path, &[]).unwrap();
-        let _ = std::fs::remove_file(&path);
+        let doc = obj(vec![
+            ("settings", obj(vec![("overlay_layout", s("list"))])),
+            (
+                "default",
+                obj(vec![
+                    ("F13", s("Base F13|a")),
+                    ("F14", s("Base F14|b")),
+                    (
+                        "M1",
+                        obj(vec![
+                            ("F13", s("Layer F13|c")),
+                            ("Numpad1", s("Vol -|{Volume_Down}")),
+                        ]),
+                    ),
+                ]),
+            ),
+        ]);
+        let (cfg, warnings) = load_doc(&doc);
         assert!(warnings.is_empty(), "{warnings:?}");
 
         let base = build_view(&cfg, None, 0, 0);
@@ -243,18 +267,20 @@ mod tests {
 
     #[test]
     fn list_shows_letters_and_digits_bound_in_config() {
-        let text = "[settings]\n\
-                    overlay_layout = \"list\"\n\
-                    [default]\n\
-                    A = \"Left|{Left}\"\n\
-                    Z = \"Right|{Right}\"\n\
-                    \"0\" = \"Zero|0\"\n\
-                    9 = \"Nine|9\"\n\
-                    \";\" = \"Semi|;\"\n";
-        let path = std::env::temp_dir().join("remapme-list-letters.toml");
-        std::fs::write(&path, text).unwrap();
-        let (cfg, warnings) = crate::config::load_with(&path, &[]).unwrap();
-        let _ = std::fs::remove_file(&path);
+        let doc = obj(vec![
+            ("settings", obj(vec![("overlay_layout", s("list"))])),
+            (
+                "default",
+                obj(vec![
+                    ("A", s("Left|{Left}")),
+                    ("Z", s("Right|{Right}")),
+                    ("0", s("Zero|0")),
+                    ("9", s("Nine|9")),
+                    (";", s("Semi|;")),
+                ]),
+            ),
+        ]);
+        let (cfg, warnings) = load_doc(&doc);
         assert!(warnings.is_empty(), "{warnings:?}");
 
         let v = build_view(&cfg, None, 0, 0);
@@ -264,11 +290,11 @@ mod tests {
 
     #[test]
     fn macropad_keeps_its_twelve_cells() {
-        let text = "[default]\nF13 = \"Seven|7\"\nF24 = \"MO 2|MO(2)\"\n";
-        let path = std::env::temp_dir().join("remapme-macropad-cells.toml");
-        std::fs::write(&path, text).unwrap();
-        let cfg = crate::config::load_with(&path, &[]).unwrap().0;
-        let _ = std::fs::remove_file(&path);
+        let doc = obj(vec![(
+            "default",
+            obj(vec![("F13", s("Seven|7")), ("F24", s("MO 2|MO(2)"))]),
+        )]);
+        let cfg = load_doc(&doc).0;
 
         let v = build_view(&cfg, None, 0, 0);
         assert_eq!(v.cells[0], "Seven");
