@@ -282,6 +282,8 @@ fn worker(rx: mpsc::Receiver<Job>) {
             Action::Run(c) => send::run(c),
             Action::Reload => post_command(menu::ID_RELOAD),
             Action::TogglePause => post_command(menu::ID_PAUSE),
+            Action::ToggleAppOnly => post_command(menu::ID_TOGGLE_APP_ONLY),
+            Action::ResetModifiers => send::reset_modifiers(),
         }
     }
 }
@@ -336,6 +338,47 @@ pub fn reload_config() {
     post_command(menu::ID_RELOAD);
 }
 
+/// The overlay's target geometry for the current config, in **physical
+/// pixels**: the rect the built-in overlay window would occupy — size from
+/// the layout (`overlay_width`/`overlay_height` for macropad;
+/// `list_overlay_size`, or the content measurement of `view`, for list),
+/// position from `overlay_align` on the foreground app's monitor, clamped
+/// to the work area with a margin.
+///
+/// GUI layers usually work in logical pixels: divide `x`/`y` by `scale`
+/// (system DPI / 96) for a logical-px window API and pass `w`/`h` as-is
+/// to a device-px one.
+///
+/// `view` picks the size source — pass the view you are painting (the list
+/// layout measures its content with it), or `None` for the resting size.
+/// Returns `None` before a config is loaded. Callable from any thread.
+#[derive(Clone, Copy, Debug)]
+pub struct OverlayGeometry {
+    /// Physical px on the virtual screen (negative left of / above primary).
+    pub x: i32,
+    /// Physical px on the virtual screen.
+    pub y: i32,
+    /// Client size in device px, clamped to the monitor work area.
+    pub w: i32,
+    /// Client size in device px.
+    pub h: i32,
+    /// System DPI factor (DPI / 96): logical = physical / scale.
+    pub scale: f32,
+}
+
+pub fn overlay_geometry(view: Option<&overlay::view::View>) -> Option<OverlayGeometry> {
+    let (cfg, _, _) = state::snapshot()?;
+    let (x, y, w, h) = unsafe { overlay::target_geom(&cfg, view) };
+    let scale = unsafe { windows::Win32::UI::HiDpi::GetDpiForSystem() } as f32 / 96.0;
+    Some(OverlayGeometry {
+        x,
+        y,
+        w,
+        h,
+        scale,
+    })
+}
+
 /// Opens the active configuration in Notepad, like the tray's "Open config".
 /// This can be called from any thread.
 pub fn open_config() {
@@ -352,6 +395,24 @@ pub fn toggle_pause() -> bool {
 /// The flag changes immediately; repainting is forwarded to the window thread.
 pub fn toggle_always_overlay() -> bool {
     overlay::toggle_force()
+}
+
+/// Toggles the overlay's app-only scope (the `overlay_app_only` setting)
+/// and returns the new state: with it on, the overlay lists only the keys
+/// the foreground app's own profile defines; default-profile keys keep
+/// firing either way. A config reload resets it to the file's value.
+/// Callable from any thread; the change applies on the window thread.
+pub fn toggle_app_only() -> bool {
+    menu::toggle_app_only()
+}
+
+/// Resync stuck modifier state in the foreground app by tapping
+/// every modifier key (see `send::reset_modifiers`). The panic
+/// button for apps like Photoshop that track modifiers themselves
+/// and can miss a chord's key-up. Call from any thread; the taps go
+/// to whatever has focus.
+pub fn reset_modifiers() {
+    send::reset_modifiers();
 }
 
 /// Stops the remapper, like its tray's "Exit" item. When remapme is embedded,
@@ -759,6 +820,18 @@ unsafe fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlay_geometry_without_config_is_none() {
+        // No runtime spawned: nothing to measure against.
+        assert!(overlay_geometry(None).is_none());
+    }
+
+    #[test]
+    fn toggle_app_only_without_runtime_is_false() {
+        // No runtime spawned: nothing to flip, and no panic.
+        assert!(!menu::toggle_app_only());
+    }
 
     #[test]
     fn config_path_in_override_seeds_bundled_config() {

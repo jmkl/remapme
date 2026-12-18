@@ -46,6 +46,7 @@ pub const ID_OPEN: usize = 1002;
 pub const ID_PAUSE: usize = 1003;
 pub const ID_EXIT: usize = 1004;
 pub const ID_OVERLAY: usize = 1005;
+pub const ID_TOGGLE_APP_ONLY: usize = 1006;
 
 /// True while `TrackPopupMenu` is running. Command handlers must not run while
 /// the menu's modal loop is active: reload can show a dialog, and a dialog
@@ -195,6 +196,32 @@ pub fn toggle_pause() -> bool {
     paused
 }
 
+/// Flip `overlay_app_only` on the live config (a reload resets it to the
+/// file's value) and return the new state. The overlay is republished so
+/// an already-visible one rescopes at once.
+pub fn toggle_app_only() -> bool {
+    let on = {
+        let Ok(mut g) = RT.lock() else {
+            return false;
+        };
+        let Some(rt) = g.as_mut() else {
+            return false;
+        };
+        let mut cfg = (*rt.cfg).clone();
+        let on = !cfg.overlay_app_only;
+        cfg.overlay_app_only = on;
+        rt.cfg = Arc::new(cfg);
+        on
+    };
+    tray_tip(if on {
+        "Overlay: app keys only"
+    } else {
+        "Overlay: all keys"
+    });
+    post_overlay(0);
+    on
+}
+
 pub unsafe fn show_menu(hwnd: HWND) {
     // Never open a second popup from inside the first menu's modal loop.
     if MENU_OPEN.swap(true, Ordering::AcqRel) {
@@ -208,6 +235,11 @@ pub unsafe fn show_menu(hwnd: HWND) {
             .ok()
             .and_then(|g| g.as_ref().map(|r| r.paused))
             .unwrap_or(false);
+        let app_only = RT
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|r| r.cfg.overlay_app_only))
+            .unwrap_or(false);
         let forced = OVERLAY_FORCE.load(Ordering::Relaxed);
         let Ok(menu) = CreatePopupMenu() else { return };
         let _ = AppendMenuW(menu, MF_STRING, ID_RELOAD, w!("Reload config"));
@@ -218,6 +250,12 @@ pub unsafe fn show_menu(hwnd: HWND) {
             MF_STRING
         };
         let _ = AppendMenuW(menu, f, ID_OVERLAY, w!("Always show overlay"));
+        let f = if app_only {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        };
+        let _ = AppendMenuW(menu, f, ID_TOGGLE_APP_ONLY, w!("Overlay: app keys only"));
         let f = if paused {
             MF_STRING | MF_CHECKED
         } else {
@@ -307,6 +345,9 @@ pub unsafe extern "system" fn wndproc(
                 }
                 ID_OVERLAY => {
                     crate::toggle_always_overlay();
+                }
+                ID_TOGGLE_APP_ONLY => {
+                    toggle_app_only();
                 }
                 ID_EXIT => {
                     remove_tray(hwnd);

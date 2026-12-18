@@ -56,6 +56,7 @@ fn config(): json {
 | `overlay_width` | int, clamped 240..=4000 | 664 | Macropad resting width (logical px) |
 | `overlay_height` | int, clamped 120..=2000 | 274 | Macropad resting height |
 | `list_overlay_size` | `[width, height]`, clamped 1..=4000 | `[0, 0]` | List-layout fixed size; `[0, 0]` = content-measured |
+| `overlay_app_only` / `app_only` | bool | `false` | Overlay lists only the foreground app's own profile keys (macropad cells bound only in `default` go blank). Default keys keep *firing* — only the display is scoped. Flip at runtime with `call:toggleapponly` or the tray's "Overlay: app keys only" item; a reload resets it to this value |
 | `inherit_default` | bool | `true` | App profiles inherit `default` bindings |
 | `inherit_layers` | bool | `true` | Missing keys fall through lower layers to base |
 | `mod1`..`mod15` (also `m1`..) | key name string | — | That key acts as `MO(n)` while held |
@@ -86,8 +87,10 @@ A spec string is parsed in this order (`config::parse_action`):
 3. `run:<command line>` → launch a program.
 4. `call:<name>` → built-ins: `cycleapp+` (alt-tab forward), `cycleapp-`
    (alt-tab back), `cyclelayer`/`layer` (cycle the latched layer),
-   `reload`, `pause`, `mo<n>` such as `call:mo3` (momentary layer while
-   held), `layer<n>` such as `call:layer2` (latch layer *n*, 0 = base).
+   `reload`, `pause`, `toggleapponly`/`apponly` (flip the overlay's
+   app-only scope — see `overlay_app_only`), `mo<n>` such as `call:mo3`
+   (momentary layer while held), `layer<n>` such as `call:layer2`
+   (latch layer *n*, 0 = base).
 5. `MO(n)` / `MO1` / `M(3)` written straight into a binding → momentary
    layer (layers are 1..=15).
 6. Otherwise the string is a **send spec** (below). A retired
@@ -162,7 +165,17 @@ for the built-ins `run`/`sound`/`call` the table `value` must be a string
 was retired and now errors at load with a hint to use the constructor.
 
 QuickRestore registers `batchplay` (typed `{channel, delta, range?}` or
-raw descriptors), `script` (a script file name) and `bringtofront`.
+raw descriptors), `script` (a script file name), `call_fn` (a call into
+the config script, re-evaluated per dispatch), `eval_script` (raw JS
+sent straight to the plugin) and `defer`.
+
+`defer` rides the ntek `defer name(args)` keyword (see the ntek book):
+the call is captured at config load — never run there — and arrives as
+a marker carrying `{ fn, args }`. QuickRestore resolves it on keypress:
+script function first, host function second. So a binding like
+`action: defer local_func(10, "something")` runs config-defined logic
+(or a host fn like `bring_to_front()`) exactly when the key fires,
+with the arguments carried as data.
 
 ## QuickRestore `key_*` constructors
 
@@ -270,3 +283,34 @@ remapme::builder()
 Without a loader, `spawn()` fails with a clear message rather than
 guessing a format. See `examples/ps.rs` for a complete host (ntek
 engine, `include:` merging, typed payload structs).
+
+### Overlay geometry and scope (host API)
+
+Hosts that paint their own overlay (`Builder::on_overlay_view`) can ask
+remapme for the exact geometry the built-in overlay window would use:
+
+```rust
+// (x, y, w, h) in physical px, plus the system DPI factor (DPI / 96):
+// divide x/y for a logical-px window API, pass w/h to a device-px one.
+if let Some(g) = remapme::overlay_geometry(Some(&view)) {
+    window.set_position(g.x as f32 / g.scale, g.y as f32 / g.scale);
+    window.set_size(g.w, g.h);
+}
+```
+
+`overlay_geometry` resolves `overlay_align` against the foreground
+app's monitor, picks the layout's size (`overlay_width`/`overlay_height`
+for macropad; `list_overlay_size`, or the content measurement of the
+passed view, for list), clamps to the work area, and returns `None`
+before a config is loaded. Pass the view you are painting, or `None`
+for the resting size. Re-applying it on every published view makes a
+config reload (which republishes) move and resize the window, and makes
+a foreground switch follow that app's monitor.
+
+`remapme::toggle_app_only()` flips `overlay_app_only` on the live
+config and returns the new state — the same switch as the
+`call:toggleapponly` action and the tray's "Overlay: app keys only"
+item. The overlay is republished, so a visible one rescopes at once; a
+config reload resets the flag to the file's value. The other host
+controls: `toggle_pause()`, `toggle_always_overlay()`, `reload_config()`,
+`open_config()`, `reset_modifiers()`.

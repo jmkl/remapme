@@ -153,7 +153,10 @@ fn convert(v: &ntek::Value) -> remapme::Value {
         ntek::Value::Enum(_, variant) => remapme::Value::Str(variant.clone()),
         ntek::Value::Type(t) => remapme::Value::Str(t.to_string()),
         ntek::Value::Function(_) => remapme::Value::Str("<fn>".into()),
-        ntek::Value::Host(_) => remapme::Value::Str(v.to_string()),
+        ntek::Value::Host(_) | ntek::Value::Js(_) => remapme::Value::Str(v.to_string()),
+        // inert `defer name(args)` capture; a dispatching host turns it
+        // into an action marker before it reaches a document
+        ntek::Value::Deferred { .. } => remapme::Value::Str(v.to_string()),
     }
 }
 

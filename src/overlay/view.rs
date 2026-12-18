@@ -5,6 +5,7 @@
 //! list layout gets every key that is currently reachable through the config.
 
 use std::collections::{BTreeSet, HashSet};
+use std::sync::Arc;
 
 use crate::{
     config::{Action, Binding, Config, OverlayLayout},
@@ -57,11 +58,29 @@ fn is_mo(b: &Binding) -> Option<u8> {
     }
 }
 
+/// Binding resolution *for the overlay*: identical to [`Config::lookup`]
+/// except that `cfg.overlay_app_only` restricts it to the foreground
+/// app's own profile. Default-profile keys keep *firing* for every app
+/// (that lookup is untouched) — they just are not shown. Settings-level
+/// `mo_keys` are checked separately by callers, as always.
+fn view_lookup(cfg: &Config, exe: Option<&str>, layers: u16, vk: u32) -> Option<Arc<Binding>> {
+    if !cfg.overlay_app_only {
+        return cfg.lookup(exe, layers, vk);
+    }
+    let app = exe.and_then(|e| cfg.profiles.get(e))?;
+    for l in cfg.chain(layers) {
+        if let Some(b) = app.layers[l].get(&vk) {
+            return Some(b.clone());
+        }
+    }
+    None
+}
+
 fn label(cfg: &Config, exe: Option<&str>, layers: u16, vk: u32) -> String {
     if let Some(n) = cfg.mo_keys.get(&vk) {
         return format!("MO {n}");
     }
-    match cfg.lookup(exe, layers, vk) {
+    match view_lookup(cfg, exe, layers, vk) {
         Some(b) => is_mo(&b).map(|n| format!("MO {n}")).unwrap_or_else(|| {
             if b.label.is_empty() {
                 describe(&b.action)
@@ -105,17 +124,23 @@ fn describe(action: &Action) -> String {
         }
         Action::Reload => "Reload config".into(),
         Action::TogglePause => "Pause".into(),
+        Action::ToggleAppOnly => "Toggle app-only overlay".into(),
+        Action::ResetModifiers => "Reset modifiers".into(),
     }
 }
 
 /// All vks that appear anywhere in the current app profile or `[default]`.
-/// `cfg.lookup` then filters them down to the active layer chain.
+/// [`view_lookup`] then filters them down to the active layer chain. With
+/// `cfg.overlay_app_only` the default profile is not a candidate at all —
+/// its keys keep firing, they just do not show.
 fn candidate_vks(cfg: &Config, exe: Option<&str>) -> BTreeSet<u32> {
     let mut vks = BTreeSet::new();
-    let profiles = [
-        exe.and_then(|e| cfg.profiles.get(e)),
-        cfg.profiles.get("default"),
-    ];
+    let default = if cfg.overlay_app_only {
+        None
+    } else {
+        cfg.profiles.get("default")
+    };
+    let profiles = [exe.and_then(|e| cfg.profiles.get(e)), default];
     for profile in profiles.into_iter().flatten() {
         for layer in &profile.layers {
             vks.extend(layer.keys().copied());
@@ -129,7 +154,7 @@ fn rows(cfg: &Config, exe: Option<&str>, layers: u16) -> Vec<Row> {
     let mut rows: Vec<Row> = candidate_vks(cfg, exe)
         .into_iter()
         .filter_map(|vk| {
-            let bound = cfg.lookup(exe, layers, vk).is_some();
+            let bound = view_lookup(cfg, exe, layers, vk).is_some();
             let mo = cfg.mo_keys.contains_key(&vk);
             if !bound && !mo {
                 return None;
@@ -169,7 +194,7 @@ pub(crate) fn build_view(cfg: &Config, exe: Option<&str>, layers: u16, hot: u32)
             .mo_keys
             .get(&vk)
             .copied()
-            .or_else(|| cfg.lookup(exe, layers, vk).and_then(|b| is_mo(&b)));
+            .or_else(|| view_lookup(cfg, exe, layers, vk).and_then(|b| is_mo(&b)));
         if let Some(n) = mo {
             if layers & layer_bit(n) != 0 {
                 hot_vks.insert(vk);
@@ -286,6 +311,70 @@ mod tests {
         let v = build_view(&cfg, None, 0, 0);
         assert_eq!(keys(&v), vec!["0", "9", "A", "Z", ";"]);
         assert_eq!(v.rows[2].label, "Left");
+    }
+
+    #[test]
+    fn app_only_limits_the_overlay_to_the_app_profile() {
+        let doc = obj(vec![
+            (
+                "settings",
+                obj(vec![
+                    ("overlay_app_only", crate::config::Value::Bool(true)),
+                    ("overlay_layout", s("list")),
+                ]),
+            ),
+            (
+                "default",
+                obj(vec![
+                    ("F13", s("Default F13|a")),
+                    ("Numpad1", s("Vol|{Volume_Down}")),
+                ]),
+            ),
+            ("photoshop.exe", obj(vec![("F14", s("App F14|b"))])),
+        ]);
+        let (cfg, warnings) = load_doc(&doc);
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        // The overlay lists only the app's own keys...
+        let v = build_view(&cfg, Some("photoshop.exe"), 0, 0);
+        assert_eq!(keys(&v), vec!["F14"]);
+
+        // ...but the default keys still fire (lookup is untouched).
+        assert!(cfg.lookup(Some("photoshop.exe"), 0, 0x7C).is_some()); // F13
+
+        // An app without a profile shows nothing of its own.
+        let v = build_view(&cfg, Some("notepad.exe"), 0, 0);
+        assert!(v.rows.is_empty());
+
+        // Control: with the option off (the default), both show.
+        let doc = obj(vec![
+            ("settings", obj(vec![("overlay_layout", s("list"))])),
+            ("default", obj(vec![("F13", s("Default F13|a"))])),
+            ("photoshop.exe", obj(vec![("F14", s("App F14|b"))])),
+        ]);
+        let (cfg, warnings) = load_doc(&doc);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let v = build_view(&cfg, Some("photoshop.exe"), 0, 0);
+        assert_eq!(keys(&v), vec!["F13", "F14"]);
+    }
+
+    #[test]
+    fn app_only_blanks_macropad_cells_bound_only_in_default() {
+        let doc = obj(vec![
+            (
+                "settings",
+                obj(vec![("overlay_app_only", crate::config::Value::Bool(true))]),
+            ),
+            ("default", obj(vec![("F13", s("Default F13|a"))])),
+            ("photoshop.exe", obj(vec![("F14", s("App F14|b"))])),
+        ]);
+        let (cfg, warnings) = load_doc(&doc);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let v = build_view(&cfg, Some("photoshop.exe"), 0, 0);
+        // cells are F13..F24 row-major: F13 (cell 0) is default-only, so
+        // blank; F14 (cell 1) is the app's own.
+        assert_eq!(v.cells[0], "");
+        assert_eq!(v.cells[1], "App F14");
     }
 
     #[test]

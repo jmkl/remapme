@@ -524,7 +524,13 @@ pub unsafe fn on_overlay(hwnd: HWND, fired: u32) {
     // key pins the overlay open; a latched layer just flashes with each action
     // and then hides again.
     let active = layers != 0;
-    let visible = ov.map(|h| IsWindowVisible(h).as_bool()).unwrap_or(false);
+    // "Visible" must include the published snapshot state: hosts that
+    // render `OverlayView` themselves have no GDI window (`ov` is
+    // None), and without this the release refresh below publishes
+    // hidden instantly instead of letting T_HIDE expire after
+    // `overlay_hide_ms`.
+    let visible = ov.map(|h| IsWindowVisible(h).as_bool()).unwrap_or(false)
+        || CB_SHOWN.load(Ordering::Relaxed);
     let want_show =
         mode == OverlayMode::Always || active || (mode == OverlayMode::Flash && fired != 0);
     if !want_show && !visible {

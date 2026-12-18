@@ -90,7 +90,7 @@ fn config(): json {
         // include: ["apps/photoshop.ntek"],
 
         settings: {
-            overlay: "hold",            // off | hold | flash | always
+            overlay: "always",            // off | hold | flash | always
             overlay_layout: "macropad", // macropad (F13..F24 + Numpad1..9) | list (which-key style)
             overlay_align: "bottom-right", // bottom-left | bottom-right | "x:y"
                                            // exact form is physical pixels from the active monitor's

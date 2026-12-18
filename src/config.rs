@@ -139,6 +139,14 @@ pub enum Action {
     SetLayer(u8),
     Reload,
     TogglePause,
+    /// Flip `overlay_app_only` at runtime (like the tray item): the
+    /// overlay then lists only the foreground app's own profile keys.
+    /// A config reload resets it to the file's value.
+    ToggleAppOnly,
+    /// Tap every modifier key (separate delayed down/up pairs) to
+    /// resync apps that track modifier state themselves and can miss
+    /// a chord's key-up (Photoshop leaves Win stuck-down).
+    ResetModifiers,
 }
 
 pub struct Binding {
@@ -148,6 +156,7 @@ pub struct Binding {
 }
 
 /// index = layer number (0 base, 1..=15 `M1`..`M15`)
+#[derive(Clone)]
 pub struct Profile {
     pub layers: Vec<HashMap<u32, Arc<Binding>>>,
 }
@@ -213,6 +222,7 @@ pub enum OverlayMode {
     Always,
 }
 
+#[derive(Clone)]
 pub struct Config {
     pub overlay: OverlayMode,
     pub overlay_layout: OverlayLayout,
@@ -231,6 +241,11 @@ pub struct Config {
     /// positive pair switches the list off its content-measured size; `(0, 0)`
     /// keeps the content-measured behaviour.
     pub list_overlay_size: (i32, i32),
+    /// Display-only scope for the overlay: when true it shows only the
+    /// keys the foreground app's own profile defines. Default-profile
+    /// keys keep *firing* for every app (that lookup is untouched) — they
+    /// just are not listed. Settings-level `mo_keys` still show.
+    pub overlay_app_only: bool,
     /// keys that switch a layer on while held, from `[settings]` (`mod1`, `m5`, ...)
     pub mo_keys: HashMap<u32, u8>,
     pub inherit_default: bool,
@@ -315,6 +330,7 @@ pub fn from_document(
         overlay_width: 664,
         overlay_height: 274,
         list_overlay_size: (0, 0),
+        overlay_app_only: false,
         mo_keys: HashMap::new(),
         inherit_default: true,
         inherit_layers: true,
@@ -428,6 +444,7 @@ pub fn from_document(
                             );
                         }
                     }
+                    ("overlay_app_only" | "app_only", Value::Bool(b)) => cfg.overlay_app_only = *b,
                     ("mod_tap", _) => {} // removed feature; ignored so old configs still load
                     ("include", _) => warnings.push(
                         "[settings] include: put `include: [\"file.ntek\"]` at the top level, \
@@ -655,6 +672,8 @@ fn parse_action(s: &str, dir: &Path, user_actions: &[String]) -> Result<Action, 
             "layer" | "cyclelayer" => Ok(Action::CycleLayer),
             "reload" => Ok(Action::Reload),
             "pause" => Ok(Action::TogglePause),
+            "toggleapponly" | "apponly" => Ok(Action::ToggleAppOnly),
+            "winreset" | "modreset" | "resetmodifiers" => Ok(Action::ResetModifiers),
             // call:mo3 / call:m3 = MO(3) while held, call:layer3 = force layer 3
             other => {
                 if let Some(n) = mo_number(other) {
@@ -771,7 +790,10 @@ mod tests {
             ntek::Value::Enum(_, variant) => Value::Str(variant.clone()),
             ntek::Value::Type(t) => Value::Str(t.to_string()),
             ntek::Value::Function(_) => Value::Str("<fn>".into()),
-            ntek::Value::Host(_) => Value::Str(v.to_string()),
+            ntek::Value::Host(_) | ntek::Value::Js(_) => Value::Str(v.to_string()),
+            // inert `defer name(args)` capture; the dispatching host
+            // (QuickRestore) turns it into an action marker first
+            ntek::Value::Deferred { .. } => Value::Str(v.to_string()),
         }
     }
 
@@ -937,6 +959,18 @@ mod tests {
     }
 
     #[test]
+    fn call_modreset_parses() {
+        for text in ["call:winreset", "call:modreset", "call:resetmodifiers"] {
+            let action = super::parse_action(text, std::path::Path::new("."), &[]).unwrap();
+            assert!(
+                matches!(action, crate::config::Action::ResetModifiers),
+                "{text} -> {}",
+                action_kind(&action)
+            );
+        }
+    }
+
+    #[test]
     fn actions_accept_key_value_tables() {
         use crate::config::Action;
 
@@ -1089,7 +1123,37 @@ mod tests {
             crate::config::Action::SetLayer(_) => "SetLayer",
             crate::config::Action::Reload => "Reload",
             crate::config::Action::TogglePause => "TogglePause",
+            crate::config::Action::ToggleAppOnly => "ToggleAppOnly",
+            crate::config::Action::ResetModifiers => "ResetModifiers",
         }
+    }
+
+    #[test]
+    fn call_toggle_app_only_parses() {
+        let dir = std::path::Path::new(".");
+        for text in ["call:toggleapponly", "call:apponly", "CALL:ToggleAppOnly"] {
+            assert!(
+                matches!(
+                    super::parse_action(text, dir, &[]).unwrap(),
+                    crate::config::Action::ToggleAppOnly
+                ),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn settings_overlay_app_only_parses() {
+        let doc = crate::config::Value::object([(
+            "settings".to_string(),
+            crate::config::Value::object([(
+                "overlay_app_only".to_string(),
+                crate::config::Value::Bool(true),
+            )]),
+        )]);
+        let (cfg, warnings) = super::from_document(&doc, std::path::Path::new("."), &[], &[]).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(cfg.overlay_app_only);
     }
 
     #[test]

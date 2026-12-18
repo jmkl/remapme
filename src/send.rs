@@ -1,6 +1,7 @@
 //! AutoHotkey-style send-string parser + SendInput, sound and run helpers.
 
 use std::path::Path;
+use std::time::Duration;
 
 use windows::{
     Win32::{
@@ -70,6 +71,11 @@ pub fn key_vk(name: &str) -> Option<(u16, bool)> {
     if let Some(num) = n.strip_prefix('f').and_then(|x| x.parse::<u16>().ok()) {
         if (1..=24).contains(&num) {
             return Some((0x70 + num - 1, false));
+        }
+    }
+    if let Some(num) = n.strip_prefix('k').and_then(|x| x.parse::<u16>().ok()) {
+        if (0..=9).contains(&num) {
+            return Some((0x30 + num, false));
         }
     }
     if let Some(num) = n.strip_prefix("numpad").and_then(|x| x.parse::<u16>().ok()) {
@@ -166,15 +172,75 @@ pub fn key_vk(name: &str) -> Option<(u16, bool)> {
 /// `key.ntek`) iterate this list; `F1`–`F24`, `Numpad0`–`9`, and
 /// single characters are handled dynamically by `key_vk` itself.
 pub const NAMED_KEYS: &[&str] = &[
-    "enter", "tab", "esc", "space", "backspace", "delete", "insert", "home", "end", "pageup",
-    "pagedown", "up", "down", "left", "right", "printscreen", "capslock", "numlock",
-    "scrolllock", "pause", "help", "sleep", "ctrl", "lctrl", "rctrl", "alt", "lalt", "ralt",
-    "shift", "lshift", "rshift", "win", "rwin", "apps", "semicolon", "equals", "comma", "minus",
-    "period", "slash", "backtick", "lbracket", "backslash", "rbracket", "quote", "oem102",
-    "numpadmul", "numpadadd", "numpadsub", "numpaddot", "numpaddiv", "numpadenter", "volume_up",
-    "volume_down", "volume_mute", "media_play_pause", "media_next", "media_prev", "media_stop",
-    "launch_mail", "launch_media", "launch_app1", "launch_app2", "browser_back",
-    "browser_forward", "browser_refresh", "browser_stop", "browser_search", "browser_favorites",
+    "enter",
+    "tab",
+    "esc",
+    "space",
+    "backspace",
+    "delete",
+    "insert",
+    "home",
+    "end",
+    "pageup",
+    "pagedown",
+    "up",
+    "down",
+    "left",
+    "right",
+    "printscreen",
+    "capslock",
+    "numlock",
+    "scrolllock",
+    "pause",
+    "help",
+    "sleep",
+    "ctrl",
+    "lctrl",
+    "rctrl",
+    "alt",
+    "lalt",
+    "ralt",
+    "shift",
+    "lshift",
+    "rshift",
+    "win",
+    "rwin",
+    "apps",
+    "semicolon",
+    "equals",
+    "comma",
+    "minus",
+    "period",
+    "slash",
+    "backtick",
+    "lbracket",
+    "backslash",
+    "rbracket",
+    "quote",
+    "oem102",
+    "numpadmul",
+    "numpadadd",
+    "numpadsub",
+    "numpaddot",
+    "numpaddiv",
+    "numpadenter",
+    "volume_up",
+    "volume_down",
+    "volume_mute",
+    "media_play_pause",
+    "media_next",
+    "media_prev",
+    "media_stop",
+    "launch_mail",
+    "launch_media",
+    "launch_app1",
+    "launch_app2",
+    "browser_back",
+    "browser_forward",
+    "browser_refresh",
+    "browser_stop",
+    "browser_search",
+    "browser_favorites",
     "browser_home",
 ];
 
@@ -474,6 +540,35 @@ pub fn send_steps(steps: &[Step]) {
     }
 }
 
+/// Resync modifier state in the foreground app by tapping every
+/// modifier key (Ctrl/Alt/Shift/Win, both sides): a down/up pair per
+/// key as *separate* SendInput calls with a gap between them. Some
+/// apps (Photoshop) track modifier state in their own keyboard hook
+/// and can miss the key-up of a chord — leaving e.g. Win stuck-down
+/// until the app restarts. Fresh tap pairs while the app is focused
+/// resync it; doing the pairs in one atomic batch (like a normal
+/// chord) risks the same miss, hence the separate calls and delays.
+pub fn reset_modifiers() {
+    for vk in [
+        VK_LWIN,
+        VK_RWIN,
+        VK_LCONTROL,
+        VK_RCONTROL,
+        VK_LMENU,
+        VK_RMENU,
+        VK_LSHIFT,
+        VK_RSHIFT,
+    ] {
+        for up in [false, true] {
+            let input = key(vk.0, false, up);
+            unsafe {
+                SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    }
+}
+
 // ------------------------------------------------------------- sound / run
 
 pub fn play_sound(path: &Path) {
@@ -591,7 +686,7 @@ mod tests {
 
 #[cfg(test)]
 mod named_keys_tests {
-    use super::{key_vk, NAMED_KEYS};
+    use super::{NAMED_KEYS, key_vk};
 
     #[test]
     fn every_named_key_resolves_and_is_unique() {
