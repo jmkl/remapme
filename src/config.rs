@@ -23,6 +23,7 @@ pub enum Value {
     Null,
     Bool(bool),
     Int(i64),
+    Tuple(Vec<Value>),
     Float(f64),
     Str(String),
     Vec(Vec<Value>),
@@ -39,6 +40,7 @@ impl Value {
             Value::Str(_) => "str",
             Value::Vec(_) => "array",
             Value::Object(_) => "object",
+            Value::Tuple(_) => "tuple",
         }
     }
 
@@ -72,6 +74,16 @@ impl fmt::Display for Value {
                 }
                 f.write_str("]")
             }
+            Value::Tuple(items) => {
+                f.write_str("(")?;
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{item}")?;
+                }
+                f.write_str(")")
+            }
             Value::Object(fields) => {
                 f.write_str("{")?;
                 for (i, (k, v)) in fields.iter().enumerate() {
@@ -96,7 +108,12 @@ pub(crate) const ACTION_MARKER: &str = "__remapme_action";
 fn as_i64(v: &Value) -> Option<i64> {
     match v {
         Value::Int(n) => Some(*n),
-        Value::Float(x) if x.is_finite() && x.fract() == 0.0 && *x >= i64::MIN as f64 && *x < -(i64::MIN as f64) => {
+        Value::Float(x)
+            if x.is_finite()
+                && x.fract() == 0.0
+                && *x >= i64::MIN as f64
+                && *x < -(i64::MIN as f64) =>
+        {
             Some(*x as i64)
         }
         _ => None,
@@ -316,7 +333,6 @@ pub fn from_document(
     user_actions: &[String],
     validators: &[(String, Validator)],
 ) -> Result<(Config, Vec<String>), String> {
-
     let mut warnings: Vec<String> = Vec::new();
     let mut cfg = Config {
         overlay: OverlayMode::Flash,
@@ -380,14 +396,12 @@ pub fn from_document(
                             }
                         }
                     }
-                    ("overlay_layout" | "layout", Value::Str(s)) => {
-                        match parse_layout(s) {
-                            Some(l) => cfg.overlay_layout = l,
-                            None => warnings.push(format!(
-                                "[settings] overlay_layout: expected macropad or list, got `{s}`"
-                            )),
-                        }
-                    }
+                    ("overlay_layout" | "layout", Value::Str(s)) => match parse_layout(s) {
+                        Some(l) => cfg.overlay_layout = l,
+                        None => warnings.push(format!(
+                            "[settings] overlay_layout: expected macropad or list, got `{s}`"
+                        )),
+                    },
                     ("overlay_align" | "align", Value::Str(s)) => match parse_align(s) {
                         Some(a) => cfg.overlay_align = a,
                         None => warnings.push(format!(
@@ -397,7 +411,8 @@ pub fn from_document(
                     },
                     ("overlay_opacity", v) => match as_i64(v) {
                         Some(n) => cfg.overlay_opacity = n.clamp(30, 255) as u8,
-                        None => warnings.push("[settings] unknown or invalid option `overlay_opacity`".into()),
+                        None => warnings
+                            .push("[settings] unknown or invalid option `overlay_opacity`".into()),
                     },
                     ("overlay_acrylic", Value::Bool(b)) => cfg.overlay_acrylic = *b,
                     ("overlay_tint", Value::Str(t)) => match parse_hex(t) {
@@ -408,7 +423,8 @@ pub fn from_document(
                     },
                     ("overlay_hide_ms", v) => match as_i64(v) {
                         Some(n) => cfg.overlay_hide_ms = n.clamp(0, 60_000) as u32,
-                        None => warnings.push("[settings] unknown or invalid option `overlay_hide_ms`".into()),
+                        None => warnings
+                            .push("[settings] unknown or invalid option `overlay_hide_ms`".into()),
                     },
                     ("overlay_font", Value::Str(s)) => {
                         let f = s.trim().to_string();
@@ -420,11 +436,13 @@ pub fn from_document(
                     }
                     ("overlay_width", v) => match as_i64(v) {
                         Some(n) => cfg.overlay_width = n.clamp(240, 4000) as i32,
-                        None => warnings.push("[settings] unknown or invalid option `overlay_width`".into()),
+                        None => warnings
+                            .push("[settings] unknown or invalid option `overlay_width`".into()),
                     },
                     ("overlay_height", v) => match as_i64(v) {
                         Some(n) => cfg.overlay_height = n.clamp(120, 2000) as i32,
-                        None => warnings.push("[settings] unknown or invalid option `overlay_height`".into()),
+                        None => warnings
+                            .push("[settings] unknown or invalid option `overlay_height`".into()),
                     },
                     ("list_overlay_size", Value::Vec(items)) => {
                         let mut nums = [0i32; 2];
@@ -501,7 +519,6 @@ pub fn from_document(
     Ok((cfg, warnings))
 }
 
-
 #[allow(clippy::too_many_arguments)]
 fn add(
     prof: &mut Profile,
@@ -574,9 +591,14 @@ fn user_event(
             "unknown user action `{name}` (register it with Builder::on_action)"
         ));
     };
-    if let Some((_, validate)) = validators.iter().find(|(n, _)| n.eq_ignore_ascii_case(registered)) {
+    if let Some((_, validate)) = validators
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(registered))
+    {
         if !validate(&payload) {
-            return Err(format!("invalid payload for `{registered}` action: {payload}"));
+            return Err(format!(
+                "invalid payload for `{registered}` action: {payload}"
+            ));
         }
     }
     Ok(Action::UserEvent {
@@ -753,7 +775,9 @@ fn table_layer(name: &str) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Config, OverlayAlign, OverlayLayout, Value, layer_index, mo_action, mo_number, table_layer};
+    use super::{
+        Config, OverlayAlign, OverlayLayout, Value, layer_index, mo_action, mo_number, table_layer,
+    };
 
     fn obj(pairs: Vec<(&str, Value)>) -> Value {
         Value::object(pairs.into_iter().map(|(k, v)| (k.to_string(), v)))
@@ -780,9 +804,12 @@ mod tests {
             ntek::Value::Float(x) => Value::Float(*x),
             ntek::Value::Str(x) => Value::Str(x.clone()),
             ntek::Value::Vec(items) => Value::Vec(items.iter().map(convert).collect()),
-            ntek::Value::Object(o) => {
-                Value::Object(o.fields.iter().map(|(k, v)| (k.clone(), convert(v))).collect())
-            }
+            ntek::Value::Object(o) => Value::Object(
+                o.fields
+                    .iter()
+                    .map(|(k, v)| (k.clone(), convert(v)))
+                    .collect(),
+            ),
             ntek::Value::Option(o) => o.as_ref().map_or(Value::Null, |b| convert(b)),
             ntek::Value::Result(r) => match r {
                 Ok(v) | Err(v) => convert(v),
@@ -814,7 +841,9 @@ mod tests {
         assert!(cfg.profiles.contains_key("default"));
         assert!(cfg.profiles.contains_key("photoshop.exe"));
         assert_eq!(
-            cfg.lookup(None, 0, 0x7C).map(|b| b.label.clone()).as_deref(),
+            cfg.lookup(None, 0, 0x7C)
+                .map(|b| b.label.clone())
+                .as_deref(),
             Some("7") // default F13 = "7|7"
         );
     }
@@ -823,7 +852,10 @@ mod tests {
     fn overlay_layout_and_align_are_parsed() {
         let doc = obj(vec![(
             "settings",
-            obj(vec![("overlay_layout", s("list")), ("align", s("bottom-left"))]),
+            obj(vec![
+                ("overlay_layout", s("list")),
+                ("align", s("bottom-left")),
+            ]),
         )]);
         let (cfg, warnings) = load_doc(&doc);
         assert!(warnings.is_empty(), "{warnings:?}");
@@ -833,7 +865,10 @@ mod tests {
 
     #[test]
     fn overlay_align_accepts_an_exact_position() {
-        let doc = obj(vec![("settings", obj(vec![("overlay_align", s("1000:100"))]))]);
+        let doc = obj(vec![(
+            "settings",
+            obj(vec![("overlay_align", s("1000:100"))]),
+        )]);
         let (cfg, warnings) = load_doc(&doc);
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(cfg.overlay_align, OverlayAlign::Exact(1000, 100));
@@ -843,7 +878,10 @@ mod tests {
     fn list_overlay_size_is_parsed() {
         let doc = obj(vec![(
             "settings",
-            obj(vec![("list_overlay_size", Value::Vec(vec![i(300), i(200)]))]),
+            obj(vec![(
+                "list_overlay_size",
+                Value::Vec(vec![i(300), i(200)]),
+            )]),
         )]);
         let (cfg, warnings) = load_doc(&doc);
         assert!(warnings.is_empty(), "{warnings:?}");
@@ -852,7 +890,10 @@ mod tests {
 
     #[test]
     fn overlay_font_is_parsed() {
-        let doc = obj(vec![("settings", obj(vec![("overlay_font", s("Bahnschrift"))]))]);
+        let doc = obj(vec![(
+            "settings",
+            obj(vec![("overlay_font", s("Bahnschrift"))]),
+        )]);
         let (cfg, warnings) = load_doc(&doc);
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(cfg.overlay_font, "Bahnschrift");
@@ -909,10 +950,7 @@ mod tests {
             obj(vec![
                 ("F13", s("M1|MO(1)")),
                 ("F15", s("B|b")),
-                (
-                    "M1",
-                    obj(vec![("F14", s("M2|MO(2)")), ("F15", s("A|a"))]),
-                ),
+                ("M1", obj(vec![("F14", s("M2|MO(2)")), ("F15", s("A|a"))])),
             ]),
         )]);
         let cfg = load_doc(&doc).0;
@@ -936,7 +974,6 @@ mod tests {
         assert_eq!(label(m1, f15).as_deref(), Some("A"));
         assert_eq!(label(0, f15).as_deref(), Some("B"));
     }
-
 
     #[test]
     fn bad_bindings_are_warnings_not_fatal() {
@@ -974,9 +1011,8 @@ mod tests {
     fn actions_accept_key_value_tables() {
         use crate::config::Action;
 
-        let binding = |label: &str, action: Value| {
-            obj(vec![("label", s(label)), ("action", action)])
-        };
+        let binding =
+            |label: &str, action: Value| obj(vec![("label", s(label)), ("action", action)]);
         let doc = obj(vec![(
             "default",
             obj(vec![
@@ -990,10 +1026,7 @@ mod tests {
                 ("F14", binding("Mute", obj(vec![("key", s("none"))]))),
                 (
                     "F15",
-                    binding(
-                        "Run",
-                        obj(vec![("key", s("run")), ("value", s("notepad"))]),
-                    ),
+                    binding("Run", obj(vec![("key", s("run")), ("value", s("notepad"))])),
                 ),
             ]),
         )]);
@@ -1052,9 +1085,9 @@ mod tests {
         let names = vec!["batchplay".to_string()];
         let validators: Vec<(String, crate::user::Validator)> = vec![(
             "batchplay".to_string(),
-            std::sync::Arc::new(|p: &Value| {
-                matches!(p, Value::Object(o) if o.contains_key("channel"))
-            }),
+            std::sync::Arc::new(
+                |p: &Value| matches!(p, Value::Object(o) if o.contains_key("channel")),
+            ),
         )];
         let dir = std::path::Path::new(".");
         let (cfg, warnings) = super::from_document(&doc, dir, &names, &validators).unwrap();
@@ -1151,7 +1184,8 @@ mod tests {
                 crate::config::Value::Bool(true),
             )]),
         )]);
-        let (cfg, warnings) = super::from_document(&doc, std::path::Path::new("."), &[], &[]).unwrap();
+        let (cfg, warnings) =
+            super::from_document(&doc, std::path::Path::new("."), &[], &[]).unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
         assert!(cfg.overlay_app_only);
     }
